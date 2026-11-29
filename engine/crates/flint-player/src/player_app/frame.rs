@@ -5,19 +5,12 @@
 
 use super::camera_cut;
 use super::hud_render::render_draw_commands;
+use super::offscreen::HudTarget;
 use super::subsystem::{EncodeCtx, FrameCtx};
 use super::PlayerApp;
 use super::TransitionPhase;
-use flint_render::{FrameInputs, GrassEntityPosition, View2d};
-use flint_runtime::state::AUDIO;
-use flint_runtime::{RuntimeSystem, StateConfig};
+use flint_render::{FrameInputs, View2d};
 use std::collections::HashSet;
-
-/// Frame time given to decoding sounds while a late audio bundle settles in
-/// (#124). A song is 85 to 190 ms of decoding in Chrome; at 2 ms a frame it
-/// spreads over a second or two, and Float's 10 ms frames stay inside one
-/// 16.7 ms vsync (at 4 ms they slipped to 33 ms now and then).
-const AUDIO_DECODE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 
 impl PlayerApp {
     /// The screen in points as scripts see it (`screen_width()` and
@@ -50,6 +43,36 @@ impl PlayerApp {
         }
     }
 
+    /// What the frame is drawn with, laid before it is drawn: a look the
+    /// scripts or a panel asked for, a look's cross-fade at this game time,
+    /// then the scripts' post overrides over both. The window's frame and a
+    /// rendered playtest's (#1191) both start here.
+    pub(super) fn lay_frame_looks(&mut self) {
+        if let Some((look, seconds)) = self.style.pending_look.take() {
+            if let Err(e) = self.fade_to_look(look.as_deref(), seconds) {
+                tracing::warn!("look: {e}");
+            }
+        }
+        // A look's cross-fade (#496) eases what the two looks differ in, at
+        // this frame's game time (#1157), under the scripts' overrides
+        // stamped below
+        self.lay_look_fade(self.core.clock.total_time);
+
+        // Apply script-driven post-processing overrides before rendering.
+        // The Rendering & Effects panel's freeze switch (ADR 0053) skips the
+        // stamp entirely so panel edits to contended fields stick; the
+        // drained overrides are plain Options re-filled each tick, so nothing
+        // piles up and un-freezing resumes on the next script write.
+        let pp_stamp_frozen = self.post.debug_freeze;
+        if let Some(renderer) = &mut self.scene_renderer {
+            if !pp_stamp_frozen && self.post.any() {
+                let mut config = renderer.post_process_config().clone();
+                self.post.stamp(&mut config);
+                renderer.set_post_process_config(config);
+            }
+        }
+    }
+
     pub(super) fn render(&mut self) {
         flint_core::scope!("render");
         // On Android, window may be None between suspended() and resumed()
@@ -57,14 +80,7 @@ impl PlayerApp {
             return;
         }
         self.update_render_scale();
-        if let Some((look, seconds)) = self.style.pending_look.take() {
-            if let Err(e) = self.fade_to_look(look.as_deref(), seconds) {
-                tracing::warn!("look: {e}");
-            }
-        }
-        // A look's cross-fade (#496) eases what the two looks differ in, on
-        // game time, under the scripts' overrides stamped below
-        self.step_look_fade(self.core.clock.delta_time);
+        self.lay_frame_looks();
         // The presented frame as a PNG (#583): a capture line on the
         // expression socket, `--record`. Nothing at all while neither asks
         #[cfg(not(target_arch = "wasm32"))]
@@ -99,42 +115,35 @@ impl PlayerApp {
 
         let view = context.frame_view(&output.texture);
 
-        // Apply script-driven post-processing overrides before rendering.
-        // The Rendering & Effects panel's freeze switch (ADR 0053) skips the
-        // stamp entirely so panel edits to contended fields stick; the
-        // drained overrides are plain Options re-filled each tick, so nothing
-        // piles up and un-freezing resumes on the next script write.
-        #[cfg(feature = "debug-hud")]
-        let pp_stamp_frozen = self.post.debug_freeze;
-        #[cfg(not(feature = "debug-hud"))]
-        let pp_stamp_frozen = false;
-        if !pp_stamp_frozen && self.post.any() {
-            let mut config = renderer.post_process_config().clone();
-            self.post.stamp(&mut config);
-            renderer.set_post_process_config(config);
-        }
-
         // Every panel applies its edits and reads back what it shows (#744):
-        // one loop, no panel asked its name. What they tell the player comes
-        // back through `PanelHost`.
-        #[cfg(feature = "debug-hud")]
-        {
-            flint_core::scope!("sync_debug_panels", self.debug_panels.len());
-            let mut host = flint_debug_ui::PanelHost {
+        // one loop, no panel asked its name, by the run's debug HUD (#1559).
+        // What they tell the player comes back through `PanelHost`.
+        // The panels are held out of the resources while they sync, so a
+        // panel finds its package's state there by type (#1616), the
+        // particles' among them (#1622)
+        let panels = match self.hud.debug {
+            Some(_) => self.core.resources.remove::<flint_package::DebugPanels>(),
+            None => None,
+        };
+        if let (Some(hud), Some(mut panels)) = (self.hud.debug.as_mut(), panels) {
+            flint_core::scope!("sync_debug_panels", panels.len());
+            let mut host = flint_package::panels::PanelHost {
                 particles_render: self.particles_render_enabled,
                 ..Default::default()
             };
-            let mut ctx = flint_debug_ui::PanelCtx {
-                world: &mut self.core.world,
-                renderer: &mut *renderer,
-                device: &context.device,
-                camera: &mut self.camera,
-                particles: &mut self.core.particles.sync,
-                host: &mut host,
-            };
-            for panel in &mut self.debug_panels {
-                panel.sync(&mut ctx);
-            }
+            hud.sync(
+                &mut panels,
+                &mut flint_package::panels::PanelCtx {
+                    world: &mut self.core.world,
+                    scene_path: &self.core.scene_path,
+                    renderer: &mut *renderer,
+                    device: &context.device,
+                    camera: &mut self.camera,
+                    resources: &mut self.core.resources,
+                    host: &mut host,
+                },
+            );
+            self.core.resources.insert(panels);
             if let Some(freeze) = host.freeze_scripts {
                 self.post.debug_freeze = freeze;
             }
@@ -142,12 +151,6 @@ impl PlayerApp {
                 self.style.pending_look = Some((look, host.look_seconds));
             }
             self.particles_render_enabled = host.particles_render;
-            // A style the F4 or F3 editor just wrote into the scene file
-            // (#364): the scene's authored settings after it, for the other
-            // editor too
-            if let Some(authored) = host.committed_styles {
-                super::debug_panels::set_panels_authored_styles(&mut self.debug_panels, &authored);
-            }
         }
 
         // F2's stats show the GPU's time too (ADR 0108), as does the perf
@@ -156,6 +159,7 @@ impl PlayerApp {
         if self.stats.view == super::StatsView::Full
             || (self.stats.perf.readout && self.stats.perf.gpu_wanted)
             || self.stats.perf.trace.is_some()
+            || self.stats.report.is_some()
         {
             if !renderer.gpu_timing() {
                 self.stats.gpu_timing =
@@ -217,14 +221,15 @@ impl PlayerApp {
                 encoder: &mut encoder,
                 device: &context.device,
                 queue: &context.queue,
-                output: &output.texture,
+                // The frame as drawn so far: the swapchain's, or the HDR
+                // stage (#1356)
+                output: context.frame_texture(&output.texture),
                 depth_view: &context.depth_view,
-                formats: (context.view_format, context.hud_format),
+                formats: (context.view_format, context.frame_copy_format()),
                 renderer: &mut *renderer,
                 world: &self.core.world,
                 camera: &self.camera,
-                #[cfg(feature = "procgen")]
-                resolver: &mut self.core.procgen_resolver,
+                resources: &mut self.core.resources,
             };
             self.core.subsystems.post_encode(&mut ctx);
         }
@@ -236,6 +241,11 @@ impl PlayerApp {
         // RenderContext::hud_view) so egui blends in display space.
         let hud_view = context.hud_view(&output.texture);
         self.render_hud(&hud_view, &mut encoder);
+        // Presenting HDR, the HUD and the stage become the swapchain image
+        // here (#1356); nothing on the sRGB swapchain
+        if let Some(context) = &self.render_context {
+            context.finish_frame(&mut encoder, &output.texture);
+        }
         if let (Some(context), Some(renderer)) = (&self.render_context, &mut self.scene_renderer) {
             // A captured frame's HUD and bone palettes, in its encoder (#1086)
             #[cfg(not(target_arch = "wasm32"))]
@@ -275,6 +285,11 @@ impl PlayerApp {
                     &place,
                 );
             }
+            // Its GPU time comes back under its number in the history, to
+            // be laid on its own record a frame or two on (#1104)
+            if let Some(timer) = renderer.gpu_timer_mut() {
+                timer.set_frame_index(self.stats.perf.gpu_frame_index());
+            }
             renderer.encode_gpu_timings(&context.device, &mut encoder);
             {
                 flint_core::scope!("submit");
@@ -293,20 +308,21 @@ impl PlayerApp {
                 self.stats.perf.trace.as_deref_mut(),
                 renderer.gpu_timer_mut(),
             ) {
-                trace.tracks.gpu(timer.take_traced());
+                trace.tracks.gpu(timer.take_traced(), timer.timestamps());
             }
-            // The GPU time read back this frame, for the frame history
-            self.stats.perf.gpu_ms(renderer.take_gpu_frame_ms());
+            // The GPU times read back this frame, each onto the frame it
+            // timed in the history
+            for time in renderer.take_gpu_frame_times() {
+                self.stats.perf.gpu_time(time.index, time.ms);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 if let Some(info) = &capture_adapter {
                     let targets = super::frame_capture::Targets::of(context, &output.texture, info);
+                    // The particles the frame drew are its feature's section
+                    // of the inputs kept before `prepare` (#1738)
                     let facts = super::frame_capture::FrameFacts {
                         world: &self.core.world,
-                        camera: &self.camera,
-                        particles: self
-                            .particles_render_enabled
-                            .then_some(&self.core.particles.sync),
                         scene_path: &self.core.scene_path,
                         project: &self.core.project,
                         index: self
@@ -342,7 +358,7 @@ impl PlayerApp {
         self.perf_mark(super::perf::Phase::Hud);
 
         // Capture the composited frame (scene + HUD) before it is presented.
-        self.capture.last_frame_time = Some(self.core.clock.total_time);
+        self.capture.last_frame_time = Some(self.core.run_time());
         if let Some(path) = self.capture_path_due() {
             flint_core::scope!("screenshot");
             // The read-back waits on the GPU and the PNG is written here, on
@@ -353,10 +369,27 @@ impl PlayerApp {
                 || flint_core::project::shown(&path),
             );
             match self.write_screenshot(&output.texture, &path) {
-                Ok(()) => self.capture.written += 1,
+                Ok(shot) => {
+                    self.capture.written += 1;
+                    self.capture.shots.push(shot);
+                }
                 Err(reason) => {
                     tracing::warn!("screenshot: {reason}");
                     self.capture.note_failure(reason);
+                }
+            }
+        }
+        // An input script's `screenshot <file>` lines (#1191)
+        for path in self.capture.take_scripted() {
+            let _shot = flint_core::frame_notes::begin(
+                flint_core::frame_notes::NoteKind::Screenshot,
+                || flint_core::project::shown(&path),
+            );
+            match self.write_screenshot(&output.texture, &path) {
+                Ok(shot) => self.capture.shots.push(shot),
+                Err(reason) => {
+                    tracing::warn!("screenshot: {reason}");
+                    self.capture.scripted_failures.push(reason);
                 }
             }
         }
@@ -366,6 +399,8 @@ impl PlayerApp {
             context.queue.present(output);
         }
         let presented = web_time::Instant::now();
+        // A load's first frame is on screen: its table (#1092)
+        self.frame_presented_for_loads();
         self.stats.perf.presented_at(presented);
         self.perf_mark(super::perf::Phase::Present);
         #[cfg(target_arch = "wasm32")]
@@ -374,7 +409,17 @@ impl PlayerApp {
         self.print_perf();
 
         if let Some(exit_after) = self.capture.exit_after {
-            if self.core.clock.total_time >= super::PERF_SKIP_SECS {
+            if self.core.run_time() >= super::PERF_SKIP_SECS {
+                // `--perf-report`'s GPU passes: every frame from here (#1093)
+                if self.stats.report.is_some() {
+                    if let Some(timer) =
+                        self.scene_renderer.as_mut().and_then(|r| r.gpu_timer_mut())
+                    {
+                        if !timer.tallying() {
+                            timer.tally(true);
+                        }
+                    }
+                }
                 self.capture.perf_frames += 1;
                 self.capture.perf_time += self.core.clock.delta_time;
                 self.capture
@@ -392,10 +437,15 @@ impl PlayerApp {
                         self.capture.perf_gpu_ms += stats.gpu_frame_ms as f64;
                         self.capture.perf_gpu_frames += 1;
                     }
+                    self.capture.perf_gpu_calls += stats.gpu_calls;
+                    if stats.gpu_calls.created() > 0 {
+                        self.capture.perf_gpu_creating += 1;
+                    }
                 }
             }
             // A shot that's due but failed waits for its retries (#639).
-            let now = self.core.clock.total_time;
+            // The run's clock: a prewarmed scene's take counts from frame 1
+            let now = self.core.run_time();
             // A script's `quit_game()` this frame has already said it (#659).
             if now >= exit_after && !self.capture.shot_pending(now) && !self.outcome.exit_requested
             {
@@ -410,9 +460,10 @@ impl PlayerApp {
     pub(super) fn print_exit_report(&mut self) {
         // Headless perf figure: average frame time over the run, so a
         // scene change can be A/B'd without watching the overlay.
-        let frames = self.capture.perf_frames;
-        if frames > 0 {
-            let avg_ms = self.capture.perf_time * 1000.0 / frames as f64;
+        // The lines and `--perf-report`'s file both come from these (#1093)
+        let numbers = self.exit_numbers();
+        if let Some(n) = &numbers {
+            let (frames, avg_ms) = (n.frames, n.mean_ms());
             // The run's figures as fields too, for `--log-format json` (#716)
             tracing::info!(
                 target: "report",
@@ -420,42 +471,35 @@ impl PlayerApp {
                 avg_ms = (avg_ms * 100.0).round() / 100.0,
                 fps = (10_000.0 / avg_ms).round() / 10.0,
                 "[perf] {frames} frames over {:.2} s after t={:.0}: avg {avg_ms:.2} ms/frame ({:.1} fps)",
-                self.capture.perf_time,
+                n.secs,
                 super::PERF_SKIP_SECS,
                 1000.0 / avg_ms
             );
-            // How even they were: a mean hides bursts (#406).
-            if let Some(dt) = self.capture.perf_pacing.dt() {
-                tracing::info!(target: "report", "[perf] dt: {dt}");
+            // How even they were: a mean hides bursts (#406); the F2
+            // overlay's main figures, averaged, so a capture can compare
+            // draw counts and culling headlessly (H9); the GPU's time when
+            // the frames were timed (--stats, ADR 0108), which under vsync
+            // reads high on an idle GPU's clocks (#380)
+            let present = self
+                .render_context
+                .as_ref()
+                .map(|c| c.present_mode_in_use());
+            let note = n.gpu.map_or(String::new(), |g| {
+                super::perf::gpu_vsync_note(present, g.mean_ms as f32, avg_ms as f32)
+            });
+            // The last is the GPU memory the renderer holds as the run ends
+            // (#1091), the report's `gpu_memory` (#1429)
+            for line in n.lines(&note) {
+                tracing::info!(target: "report", "{line}");
             }
-            if let Some(present) = self.capture.perf_pacing.present() {
-                tracing::info!(target: "report", "[perf] present to present: {present}");
-            }
-            // The F2 overlay's main figures, averaged, so a capture
-            // can compare draw counts and culling headlessly (H9).
-            let avg = |sum: u64| sum as f64 / frames as f64;
-            tracing::info!(target: "report",
-                "[perf] avg per frame: {:.0} draw calls ({:.0} entity draws, {:.0} culled, {:.0} of them by LOD), {:.0} triangles, {:.0} in shadows",
-                avg(self.capture.perf_draws),
-                avg(self.capture.perf_entity_draws),
-                avg(self.capture.perf_culled),
-                avg(self.capture.perf_lod_culled),
-                avg(self.capture.perf_triangles),
-                avg(self.capture.perf_shadow_triangles)
-            );
-            // GPU time, when the frames were timed (--stats, ADR 0108).
-            let gpu_frames = self.capture.perf_gpu_frames;
-            if gpu_frames > 0 {
-                let gpu_ms = self.capture.perf_gpu_ms / gpu_frames as f64;
-                // Under vsync an idle GPU clocks down and reads high (#380).
-                let present = self
-                    .render_context
-                    .as_ref()
-                    .map(|c| c.present_mode_in_use());
-                tracing::info!(target: "report",
-                    "[perf] avg GPU {gpu_ms:.2} ms/frame over {gpu_frames} timed frames{}",
-                    super::perf::gpu_vsync_note(present, gpu_ms as f32, avg_ms as f32)
-                );
+            // That GPU total leaves out the scopes that read zero (#1316)
+            if n.gpu.is_some() {
+                if let Some(why) = self.gpu_timestamps_unusable() {
+                    tracing::warn!(target: "report",
+                        "[perf] {}: {why}, so the GPU total counts only the scopes that read",
+                        flint_render::TIMESTAMPS_UNAVAILABLE
+                    );
+                }
             }
         }
         // The run's hitches (#1079): a mean hides the one long frame. The
@@ -467,6 +511,8 @@ impl PlayerApp {
                 tracing::info!(target: "report", "{line}");
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.write_perf_report(numbers.as_ref());
         for line in self.subsystem_report() {
             tracing::info!(target: "report", "{line}");
         }
@@ -476,7 +522,7 @@ impl PlayerApp {
         }
         // The input script's expect and wait lines (#714): what's left is
         // not reached, then a line each that failed
-        let now = self.core.clock.total_time;
+        let now = self.core.run_time();
         if let Some(script) = &mut self.capture.input_script {
             if script.has_checks() {
                 script.finish(now);
@@ -492,9 +538,9 @@ impl PlayerApp {
     /// Single-shot: the first frame at or after `capture.at`. Interval mode:
     /// the first frame at or after `capture.at`, then every `every` seconds,
     /// numbered `<stem>_0001.<ext>`, `<stem>_0002.<ext>`, ...
-    fn capture_path_due(&mut self) -> Option<std::path::PathBuf> {
+    pub(super) fn capture_path_due(&mut self) -> Option<std::path::PathBuf> {
         let base = self.capture.path.clone()?;
-        let now = self.core.clock.total_time;
+        let now = self.core.run_time();
         // Tolerance so `--screenshot-at` means the frame at that time: 210 steps of
         // 1/60 add up to a hair under 3.5, and the next frame is a step too late.
         let reached = now + 1e-6 >= self.capture.at;
@@ -532,7 +578,7 @@ impl PlayerApp {
         &self,
         texture: &wgpu::Texture,
         path: &std::path::Path,
-    ) -> Result<(), String> {
+    ) -> Result<super::ShotWritten, String> {
         let Some(context) = &self.render_context else {
             return Err("no render context".into());
         };
@@ -545,7 +591,19 @@ impl PlayerApp {
         let pixels = context
             .read_surface_rgba(texture)
             .map_err(|e| format!("read-back of {} failed: {e}", path.display()))?;
-        let img = image::RgbaImage::from_raw(texture.width(), texture.height(), pixels)
+        self.save_screenshot(pixels, texture.width(), texture.height(), path)
+    }
+
+    /// Save a frame's RGBA pixels as a PNG at `path`, its folder made: the
+    /// window's screenshots and a rendered playtest's (#1191).
+    pub(super) fn save_screenshot(
+        &self,
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        path: &std::path::Path,
+    ) -> Result<super::ShotWritten, String> {
+        let img = image::RgbaImage::from_raw(width, height, pixels)
             .ok_or_else(|| format!("pixel buffer size mismatch for {}", path.display()))?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -555,14 +613,17 @@ impl PlayerApp {
         }
         img.save(path)
             .map_err(|e| format!("failed to save {}: {e}", path.display()))?;
+        let at = self.core.run_time();
         tracing::info!(
-            "screenshot written: {} ({}x{} at t={:.2}s)",
+            "screenshot written: {} ({width}x{height} at t={at:.2}s)",
             path.display(),
-            texture.width(),
-            texture.height(),
-            self.core.clock.total_time
         );
-        Ok(())
+        Ok(super::ShotWritten {
+            path: path.to_path_buf(),
+            at,
+            width,
+            height,
+        })
     }
 
     pub(super) fn tick(&mut self) {
@@ -604,6 +665,12 @@ impl PlayerApp {
                 .clock_ticked(super::frame_history::ClockSample::of(&self.core.clock));
             self.stats.perf.game_time(self.core.clock.total_time);
             found = self.stats.hitches.observe(&self.stats.perf);
+            // `--perf-report`'s phase and script totals (#1093)
+            if let Some(report) = &mut self.stats.report {
+                report
+                    .totals
+                    .add_closed(&self.stats.perf, super::PERF_SKIP_SECS);
+            }
             // The hitch log, the exit report's counts and the gate (#1079)
             self.stats
                 .watch
@@ -616,7 +683,7 @@ impl PlayerApp {
         if self
             .launch
             .hold_at
-            .is_some_and(|t| self.core.clock.total_time >= t)
+            .is_some_and(|t| self.core.run_time() >= t)
             && self.core.clock.frame_step != Some(0.0)
         {
             self.core.clock.frame_step = Some(0.0);
@@ -637,13 +704,24 @@ impl PlayerApp {
         // egui first (ADR 0082, 0097), then the debug keys (H9) and InputState.
         // Its `expect` and `wait` lines (#714) ask the game as it stands
         // before this frame's step.
+        let drawn = self.capture.last_frame_time.is_some();
         if let Some(script) = &mut self.capture.input_script {
             flint_core::scope!("input_script");
             if self.core.event_log.is_none() && script.has_checks() {
                 self.core.event_log = Some(Vec::new());
             }
-            let probe = super::input_probe::CoreProbe(&self.core);
-            let applied = script.apply_probed(self.core.clock.total_time, &mut self.input, &probe);
+            // The last frame drawn, for a `frame` line (#1191): the HUD's
+            // draw list and, once a frame has been drawn, its renderer
+            let probe = super::input_probe::CoreProbe {
+                core: &self.core,
+                frame: super::input_probe::FrameSeen {
+                    hud: &self.hud.draw_commands,
+                    renderer: self.scene_renderer.as_ref().filter(|_| drawn),
+                },
+            };
+            // The run's clock (#1760): a script's times count from frame 1
+            let now = self.core.run_time();
+            let applied = script.apply_probed(now, &mut self.input, &probe);
             for event in applied.events {
                 self.scripted_event(event);
             }
@@ -662,7 +740,7 @@ impl PlayerApp {
         self.perf_mark(Phase::Sync);
     }
 
-    fn run_extension_pre_updates(&mut self) {
+    pub(super) fn run_extension_pre_updates(&mut self) {
         flint_core::scope!("run_extension_pre_updates");
         self.each_extension(|ext, ctx| {
             ext.pre_update(ctx);
@@ -707,7 +785,7 @@ impl PlayerApp {
                 camera: &self.camera,
                 gpu,
                 persist: &mut self.core.store,
-                audio: crate::extension::ExtensionAudio::new(&mut self.audio),
+                resources: &mut self.core.resources,
                 rays: rays.clone(),
                 scene_tables: &self.scene.tables,
                 fired_events: &mut fired_events,
@@ -727,18 +805,18 @@ impl PlayerApp {
         taken
     }
 
-    fn finish_frame(&mut self) {
-        // Apply audio low-pass filter override from scripts
-        if let Some(cutoff) = self.core.script_requests.audio_lowpass.take() {
-            self.audio.set_filter_cutoff(cutoff);
-        }
+    pub(super) fn finish_frame(&mut self) {
+        // A script's master low-pass is the audio package's, at
+        // `Stage::Sync` (#1619)
 
         // A menu put the touch controls away, or play brought them back.
         if let Some(enabled) = self.core.script_requests.touch_controls.take() {
             self.input.touch_controls_mut().set_enabled(enabled);
         }
 
-        // A quality setting moved the distance levers (#56).
+        // A script's set_lod_scale moved the distance levers (#56), which
+        // are the quality keys lod_scale and draw_distance_scale (#1149):
+        // the quality in force follows, so get_quality() reads them too.
         if let Some(renderer) = &mut self.scene_renderer {
             let lod = self.core.script_requests.lod_scale.take();
             let draw = self.core.script_requests.draw_distance_scale.take();
@@ -748,6 +826,9 @@ impl PlayerApp {
                 s.draw_distance_scale = draw.unwrap_or(s.draw_distance_scale);
                 renderer.set_lod_settings(s);
                 s = renderer.lod_settings();
+                self.quality.settings.lod_scale = s.lod_scale;
+                self.quality.settings.draw_distance_scale = s.draw_distance_scale;
+                self.core.script.set_quality_state(self.quality.settings);
             }
             self.core
                 .script
@@ -757,10 +838,7 @@ impl PlayerApp {
         // Apply cursor capture request from scripts (skipped while a debug
         // panel is open — the panel needs the mouse).
         if let Some(capture) = self.core.script_requests.cursor_captured.take() {
-            #[cfg(feature = "debug-hud")]
-            let panel_open = self.debug_panels.iter().any(|p| p.is_open());
-            #[cfg(not(feature = "debug-hud"))]
-            let panel_open = false;
+            let panel_open = self.panels_open() > 0;
             if capture && !panel_open && !self.focus.cursor_captured {
                 self.capture_cursor();
             } else if !capture && self.focus.cursor_captured {
@@ -776,12 +854,13 @@ impl PlayerApp {
         self.input.end_frame();
     }
 
-    /// The frame-budgeted procgen queue, as the frame runs it (tests).
-    #[cfg(all(test, feature = "living"))]
+    /// The asset makers' frame (procgen's budgeted queue), as the frame
+    /// runs it (tests).
+    #[cfg(test)]
     pub(super) fn tick_procgen(&mut self) {
         use super::game_core::FrameHost;
         let (core, lent) = self.lend();
-        core.tick_procgen(lent);
+        core.tick_asset_makers(lent);
     }
 
     /// Hot reload of user styles' descriptions (#275, natively): a few
@@ -855,37 +934,34 @@ impl PlayerApp {
             }
         }
 
-        // Particles packed, camera-sorted, for the upload (ADR 0068)
+        // Particles packed, camera-sorted, for the upload (ADR 0068): the
+        // particles package's system, through the kernel's point (#1622)
         if self.particles_render_enabled && self.scene_renderer.is_some() {
-            self.core.particles.pack(Some(self.camera.position_array()));
+            if let Some(particles) = particles_mut(&mut self.core.resources) {
+                particles.pack(Some(self.camera.position_array()));
+            }
         }
         // The subsystems' and the frame's inputs (#739)
 
         // The frame's inputs, and the world read into the draw lists (#739)
         let ppp = self.renderer_pixels_per_point();
-        let (Some(renderer), Some(context)) = (&mut self.scene_renderer, &self.render_context)
-        else {
+        // The window's device, or a rendered playtest's (#1191)
+        let gpu = match (&self.render_context, self.offscreen) {
+            (Some(c), _) => (&c.device, &c.queue),
+            (None, Some(g)) => (&g.device, &g.queue),
+            (None, None) => return,
+        };
+        let Some(renderer) = &mut self.scene_renderer else {
             return;
         };
-        let cam_pos = self.camera.position;
-        // The grass bends where the camera stands
-        let benders = [GrassEntityPosition {
-            position: [cam_pos.x, cam_pos.y, cam_pos.z],
-            _pad: 0.0,
-        }];
         // A hull on a dynamic body foams with the velocity the solver gave
-        // it (#749); the rest have their drawn motion differenced
-        let contact_velocities: Vec<_> = self
-            .core
-            .world
-            .entities_with_component(flint_geometry::components::OCEAN_CONTACT)
-            .iter()
-            .filter_map(|&id| Some((id, self.core.physics.dynamic_velocity(id)?)))
-            .collect();
+        // it (#749): the ocean package's share of the inputs, below
+        // (#1741); the rest have their drawn motion differenced
         let mut inputs = FrameInputs {
-            // Ocean waves run on the clock scripts see via total_time(),
-            // keeping script-side ocean_height() queries in sync with the
-            // GPU, and so do held poses (#405), the grass and the post time
+            // The look clock (the ocean package's waves among it) runs on
+            // the clock scripts see via total_time(), keeping a script's
+            // ocean_height() on the drawn sea, and so do held poses (#405),
+            // the grass and the post time
             time: self.core.clock.total_time,
             // History styles decay by game time (#342), so a --frame-step
             // capture settles alike at any step
@@ -894,18 +970,16 @@ impl PlayerApp {
             look_time: self.launch.style_time.map(f64::from),
             pixels_per_point: ppp,
             view_2d: View2d::of(&self.camera),
-            particles: self
-                .particles_render_enabled
-                .then_some(&self.core.particles.sync),
             world_lines: &self.hud.world_lines,
             style_field: self.hud.style_field.shapes(),
-            grass_benders: &benders,
-            contact_velocities: &contact_velocities,
-            // The deprecated render mode's sea (#746): a frame behind its
-            // drain, as the stamp that sets it lands after this
-            ocean_tint: self.post.ocean_tint(),
             ..Default::default()
         };
+        // The deprecated render mode (#746), lent to the render features
+        // (the ocean package's sea, #1741): a frame behind its drain, as
+        // the stamp that sets it lands after this
+        if let Some(mode) = self.post.shown_mode() {
+            inputs.features.give(mode);
+        }
         // What the subsystems draw: the boil, shallow wooze, woozy grass
         let frame = FrameCtx {
             camera: &self.camera,
@@ -915,15 +989,18 @@ impl PlayerApp {
             flint_core::scope!("subsystem_frame_inputs");
             self.core.subsystems.frame_inputs(&frame, &mut inputs);
         }
+        // The particles as packed this frame, lent to the particles
+        // package's render feature (#1738); F4 may switch them off
+        if self.particles_render_enabled {
+            lend_particles(&self.core.resources, &mut inputs.features);
+        }
         // A frame being captured keeps what it was drawn with (#1086)
         if self.frame_captures.take_for_frame() {
+            // The core's fields and each render feature's section (#1737)
             self.frame_captures
-                .keep_inputs(flint_render::frame_replay::FrameInputsState::of(
-                    &inputs,
-                    &self.core.world,
-                ));
+                .keep_inputs(renderer.frame_inputs_state(&inputs, &self.core.world));
         }
-        renderer.prepare(&context.device, &context.queue, &self.core.world, &inputs);
+        renderer.prepare(gpu.0, gpu.1, &self.core.world, &inputs);
         // Next frame's scripts cast against what this one draws (ADR 0105).
         self.core.script.set_ray_scene(renderer.ray_scene());
     }
@@ -949,7 +1026,11 @@ impl PlayerApp {
         self.post.take_from(&mut self.core.script_requests);
     }
 
-    fn render_hud(&mut self, target_view: &wgpu::TextureView, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn render_hud(
+        &mut self,
+        target_view: &wgpu::TextureView,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         flint_core::scope!("render_hud");
         // The first pass to draw an F2 view lays out what it shows and
         // uploads the glyphs that takes: the pass is timed as a note, so a
@@ -972,15 +1053,27 @@ impl PlayerApp {
         // The F1 card's table (#717), while the subsystems are here to ask
         let key_table = self.hud.key_table_open.then(|| self.debug_key_table());
 
-        let Some(window) = &self.window else { return };
-        let Some(context) = &self.render_context else {
+        // The window's target, or a rendered playtest's (#1191), which has
+        // no window: egui's input is then the target's size and no events
+        let Some(target) = HudTarget::of(self.render_context.as_ref(), self.offscreen) else {
             return;
         };
-        let Some(egui_winit) = &mut self.hud.egui_winit else {
-            return;
+        let window = self.window.as_ref();
+        let mut egui_winit = match window {
+            Some(_) => match self.hud.egui_winit.as_mut() {
+                Some(state) => Some(state),
+                None => return,
+            },
+            None => None,
         };
 
-        let mut raw_input = egui_winit.take_egui_input(window);
+        let mut raw_input = match (&mut egui_winit, window) {
+            (Some(state), Some(window)) => state.take_egui_input(window),
+            _ => super::offscreen::raw_input(
+                target.size,
+                self.launch.pixels_per_point.unwrap_or(1.0),
+            ),
+        };
         // Under --frame-step egui runs on the game clock too (#435): its
         // animations (a header opening, a tooltip fading) would otherwise
         // follow the wall clock, and a slow capture frame would land them
@@ -993,9 +1086,10 @@ impl PlayerApp {
         let draw_commands = std::mem::take(&mut self.hud.draw_commands);
         let mut extensions = std::mem::take(&mut self.extensions);
         let mut subsystems = std::mem::take(&mut self.core.subsystems);
-        #[cfg(feature = "debug-hud")]
-        let mut debug_panels = std::mem::take(&mut self.debug_panels);
-        #[cfg(all(feature = "debug-hud", feature = "living"))]
+        // The run's debug HUD and its panels, out for the pass (#1559)
+        let mut debug_hud = self.hud.debug.take();
+        let mut debug_panels =
+            super::debug_panels::panels_mut_of(&mut self.core.resources).map(std::mem::take);
         let view_proj = self.camera.view_projection_matrix();
         let ui_textures = &self.hud.textures;
         let ui_fonts = &self.hud.fonts;
@@ -1015,8 +1109,8 @@ impl PlayerApp {
             view_proj: self.camera.view_projection_matrix(),
             eye: self.camera.position_array(),
             screen: [
-                context.config.width as f32 / self.hud.egui_ctx.pixels_per_point(),
-                context.config.height as f32 / self.hud.egui_ctx.pixels_per_point(),
+                target.size[0] as f32 / self.hud.egui_ctx.pixels_per_point(),
+                target.size[1] as f32 / self.hud.egui_ctx.pixels_per_point(),
             ],
             px_per_point: self.hud.egui_ctx.pixels_per_point(),
         });
@@ -1029,7 +1123,7 @@ impl PlayerApp {
         let show_stats = stats_view == super::StatsView::Full;
         // The adapter, and on DX12 its shader compiler (#912)
         let gpu_label = if show_stats {
-            flint_render::gpu_select::adapter_short(&context.adapter.get_info())
+            flint_render::gpu_select::adapter_short(&target.adapter_info())
         } else {
             String::new()
         };
@@ -1047,12 +1141,24 @@ impl PlayerApp {
                 stats.frame_time_ms = (avg_dt * 1000.0) as f32;
                 if let Some(ctx) = &self.render_context {
                     stats.resolution = [ctx.config.width, ctx.config.height];
+                    stats.device_memory = flint_render::gpu_counts::device_memory(&ctx.device);
+                }
+                // A frame that made GPU objects is one frame of the
+                // overlay: keep it, so the row can say it (#1091)
+                if stats.gpu_calls.created() > 0 {
+                    self.stats.last_gpu_objects =
+                        Some((self.core.clock.total_time, stats.gpu_calls));
                 }
                 stats
             })
         } else {
             None
         };
+        let last_gpu_objects = self
+            .stats
+            .last_gpu_objects
+            .filter(|_| show_stats)
+            .map(|(at, calls)| (self.core.clock.total_time - at, calls));
         // Each style texture's row (#561), only while the full overlay
         // shows: closed, nothing is read or allocated
         let style_target_rows = match (&stats_data, self.scene_renderer.as_ref()) {
@@ -1062,37 +1168,26 @@ impl PlayerApp {
             _ => Vec::new(),
         };
         // The frame-time graph's frames and counters (#1078), while F2
-        // shows anything: nothing is read or allocated while it doesn't
-        #[cfg(feature = "debug-hud")]
+        // shows anything and the run has a debug HUD to draw it: nothing is
+        // read or allocated otherwise
         let clock = &self.core.clock;
-        #[cfg(feature = "debug-hud")]
-        let mut graph = self.stats.overlay_graph(|| {
-            // The display's refresh: the budget line
-            clock.vsync_period().or_else(|| {
-                let mhz = window.current_monitor()?.refresh_rate_millihertz()?;
-                (mhz > 0).then(|| 1000.0 / mhz as f64)
+        let mut graph = if debug_hud.is_some() {
+            self.stats.overlay_graph(|| {
+                // The display's refresh: the budget line
+                clock.vsync_period().or_else(|| {
+                    let mhz = window?.current_monitor()?.refresh_rate_millihertz()?;
+                    (mhz > 0).then(|| 1000.0 / mhz as f64)
+                })
             })
-        });
-        #[cfg(not(feature = "debug-hud"))]
-        let mut graph: Option<OverlayGraph> = None;
-
-        // User styles that don't compile (#275) or don't load (#425), and
-        // built-in shaders read from FLINT_STYLE_SHADER_DIR that don't
-        // compile (#418): shown until they do
-        #[cfg(feature = "debug-hud")]
-        let style_errors = {
-            let mut errors = self.core.styles.errors();
-            errors.extend(flint_render::stylize::dev_shader::errors());
-            errors
+        } else {
+            None
         };
-        // The registry they came from, for the card's "doesn't load" (#742)
-        #[cfg(feature = "debug-hud")]
-        let style_registry = self.core.styles.clone();
-        // Scripts that fail (#693), each once with its count, until the
-        // file is saved again or the scene changes
-        #[cfg(feature = "debug-hud")]
-        let (script_errors, script_errors_unkept) =
-            super::script_error_card::rows(self.core.script.errors());
+
+        // What the corner cards show (the debug HUD's): the scripts that
+        // fail (#693), the styles that don't compile or load, from the
+        // registry they came from (#742)
+        let styles = &self.core.styles;
+        let script_errors = self.core.script.errors();
 
         // A real frame: its texture updates are uploaded below (#944)
         // egui's frame: script UI, the game's, the debug panels (#1096)
@@ -1140,42 +1235,44 @@ impl PlayerApp {
 
                 // The subsystems' own (which preset is where, while two living
                 // props presets are compared, #238)
-                subsystems.ui(ctx);
+                subsystems.ui(ui);
 
-                // The pose overlay (#218) and a picked tree's marks and window
-                // (#248), in the world and under every panel.
-                #[cfg(all(feature = "debug-hud", feature = "living"))]
-                for panel in debug_panels.iter_mut() {
-                    if let Some(living) = panel
-                        .as_any_mut()
-                        .downcast_mut::<flint_debug_ui::LivingPropsDebugPanel>()
-                    {
-                        living.paint_overlay(ctx, &view_proj);
-                    }
-                }
-
-                #[cfg(feature = "debug-hud")]
-                let debug_width = super::debug_panels::show_debug_panels(
-                    ctx,
-                    &mut debug_panels,
-                    &mut |panel, ui| super::debug_panels::draw_panel(panel, &mut extensions, ui),
-                );
-                #[cfg(not(feature = "debug-hud"))]
-                let debug_width = 0.0;
-
-                match (stats_view, stats_data.as_ref()) {
-                    (super::StatsView::Full, Some(stats)) => render_stats_overlay(
+                // The debug HUD's panels (#1559): what they paint in the
+                // world (the Living Props pose overlay, #218), then the open
+                // ones in their columns, a game's drawn by its extension
+                let debug_width = match (debug_hud.as_mut(), debug_panels.as_mut()) {
+                    (Some(hud), Some(panels)) => hud.ui(flint_package::hud::HudUi {
                         ctx,
-                        stats,
-                        &style_target_rows,
-                        &gpu_label,
-                        graph.as_mut(),
-                        debug_width,
-                    ),
-                    (super::StatsView::Graph, _) => {
-                        render_graph_overlay(ctx, graph.as_mut(), debug_width)
+                        panels,
+                        view_proj,
+                        draw: &mut |panel, ui| {
+                            super::debug_panels::draw_panel(panel, &mut extensions, ui)
+                        },
+                    }),
+                    _ => 0.0,
+                };
+
+                // F2's graph is the debug HUD's to draw
+                {
+                    let mut graph = match (graph.as_mut(), debug_hud.as_mut()) {
+                        (Some(graph), Some(hud)) => Some((graph, hud)),
+                        _ => None,
+                    };
+                    match (stats_view, stats_data.as_ref()) {
+                        (super::StatsView::Full, Some(stats)) => render_stats_overlay(
+                            ctx,
+                            stats,
+                            last_gpu_objects,
+                            &style_target_rows,
+                            &gpu_label,
+                            graph.as_mut(),
+                            debug_width,
+                        ),
+                        (super::StatsView::Graph, _) => {
+                            render_graph_overlay(ctx, graph.as_mut(), debug_width)
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
 
                 // On the web, above the page's wordmark in the same corner
@@ -1187,25 +1284,21 @@ impl PlayerApp {
                 }
                 key_note.paint(ctx, 16.0);
 
-                #[cfg(feature = "debug-hud")]
-                {
+                // The script card in the corner, the style card above it,
+                // and what a style's cap left out above that
+                if let Some(hud) = debug_hud.as_mut() {
                     let inset = if cfg!(target_arch = "wasm32") {
                         52.0
                     } else {
                         0.0
                     };
-                    // The script card in the corner, the style card above it
-                    let scripts = flint_debug_ui::paint_script_errors(
+                    hud.cards(
                         ctx,
-                        &script_errors,
-                        script_errors_unkept,
-                        inset,
-                    );
-                    flint_debug_ui::paint_style_errors(
-                        ctx,
-                        &style_errors,
-                        &style_registry,
-                        inset + scripts,
+                        &flint_package::hud::Cards {
+                            script_errors,
+                            styles,
+                            inset,
+                        },
                     );
                 }
             });
@@ -1215,16 +1308,21 @@ impl PlayerApp {
         self.hud.draw_commands = draw_commands;
         self.extensions = extensions;
         self.core.subsystems = subsystems;
-        #[cfg(feature = "debug-hud")]
-        {
-            self.debug_panels = debug_panels;
+        self.hud.debug = debug_hud;
+        if let (Some(panels), Some(home)) = (
+            debug_panels,
+            super::debug_panels::panels_mut_of(&mut self.core.resources),
+        ) {
+            *home = panels;
         }
         // Fonts exist from here on; measure_text may now lay text out for real.
         self.hud
             .egui_fonts_ready
             .store(true, std::sync::atomic::Ordering::Relaxed);
 
-        egui_winit.handle_platform_output(window, full_output.platform_output);
+        if let (Some(state), Some(window)) = (egui_winit, window) {
+            state.handle_platform_output(window, full_output.platform_output);
+        }
 
         let (paint_jobs, glyphs) = {
             flint_core::scope!("egui_tessellate");
@@ -1239,31 +1337,38 @@ impl PlayerApp {
         };
 
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [context.config.width, context.config.height],
+            size_in_pixels: target.size,
             pixels_per_point: full_output.pixels_per_point,
         };
 
         let mut egui_renderer = self.hud.egui_renderer.take().unwrap();
 
+        // A pass knob may skip the HUD's drawing (#1317); it blends over
+        // the frame, so it never repeats
+        let ui_times = self.scene_renderer.as_mut().map_or(1, |r| {
+            r.pass_times("UI", Some(flint_render::pass_knobs::DRAWS_OVER_THE_FRAME))
+        });
         // The HUD's GPU time, with the renderer's phases (ADR 0108), and its
         // debug group for GPU debuggers (#1083).
-        let ui_scope = flint_render::gpu_labels::begin(
-            self.scene_renderer.as_mut().and_then(|r| r.gpu_timer_mut()),
-            encoder,
-            "UI",
-        );
+        let ui_scope = (ui_times > 0).then(|| {
+            flint_render::gpu_labels::begin(
+                self.scene_renderer.as_mut().and_then(|r| r.gpu_timer_mut()),
+                encoder,
+                "UI",
+            )
+        });
 
         {
             flint_core::scope!("egui_upload", paint_jobs.len());
             for (id, deltas) in &full_output.textures_delta.set {
                 for image_delta in deltas {
-                    egui_renderer.update_texture(&context.device, &context.queue, *id, image_delta);
+                    egui_renderer.update_texture(target.device, target.queue, *id, image_delta);
                 }
             }
 
             egui_renderer.update_buffers(
-                &context.device,
-                &context.queue,
+                target.device,
+                target.queue,
                 encoder,
                 &paint_jobs,
                 &screen_descriptor,
@@ -1271,22 +1376,22 @@ impl PlayerApp {
         }
 
         // World text goes under the HUD, against the scene's depth.
-        if !glyphs.is_empty() {
+        if !glyphs.is_empty() && ui_scope.is_some() {
             let pipeline = self.hud.world_text_pipeline.get_or_insert_with(|| {
-                super::world_text::WorldTextPipeline::new(&context.device, context.hud_format)
+                super::world_text::WorldTextPipeline::new(target.device, target.hud_format)
             });
             pipeline.draw(
-                &context.device,
-                &context.queue,
+                target.device,
+                target.queue,
                 encoder,
                 target_view,
-                &context.depth_view,
+                target.depth_view,
                 &glyphs,
                 &egui_renderer,
             );
         }
 
-        {
+        if ui_scope.is_some() {
             let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HUD Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1309,11 +1414,13 @@ impl PlayerApp {
             egui_renderer.render(&mut render_pass, &paint_jobs, &screen_descriptor);
         }
 
-        flint_render::gpu_labels::end(
-            self.scene_renderer.as_mut().and_then(|r| r.gpu_timer_mut()),
-            encoder,
-            ui_scope,
-        );
+        if let Some(ui_scope) = ui_scope {
+            flint_render::gpu_labels::end(
+                self.scene_renderer.as_mut().and_then(|r| r.gpu_timer_mut()),
+                encoder,
+                ui_scope,
+            );
+        }
 
         for id in &full_output.textures_delta.free {
             egui_renderer.free_texture(id);
@@ -1324,41 +1431,65 @@ impl PlayerApp {
         self.hud.egui_renderer = Some(egui_renderer);
     }
 
-    /// The Ocean Debug panel's CPU/GPU parity probe, when its box is
-    /// ticked (#749): a cross pinned to the CPU's wave height ahead of the
-    /// camera, on the clock the renderer's waves run on.
-    #[cfg(feature = "debug-hud")]
-    fn add_ocean_probe_lines(&mut self) {
-        let time = self.core.clock.total_time;
-        let camera_pos = self.camera.position_array();
-        let forward = self.camera.forward_vector();
-        for panel in &mut self.debug_panels {
-            if panel.name() != "Ocean Debug" {
-                continue;
+    /// What the debug HUD's panels draw in the world this frame (#1559):
+    /// the Ocean Debug panel's CPU/GPU parity probe when its box is ticked
+    /// (#749), a cross pinned to the CPU's wave height ahead of the camera,
+    /// on the clock the renderer's waves run on.
+    fn add_panel_world_lines(&mut self) {
+        let (Some(hud), Some(panels)) = (
+            self.hud.debug.as_mut(),
+            super::debug_panels::panels_mut_of(&mut self.core.resources),
+        ) else {
+            return;
+        };
+        let view = flint_package::hud::WorldView {
+            world: &self.core.world,
+            time: self.core.clock.total_time,
+            eye: self.camera.position_array(),
+            forward: self.camera.forward_vector(),
+        };
+        hud.world_lines(panels, &view, &mut self.hud.world_lines);
+    }
+
+    /// `--debug-mode` on a renderer just made (#1770): a shading mode is
+    /// the renderer's; a package's view goes in the run's `ShownViews`,
+    /// drawn from the first frame (its panel turns it off).
+    pub(super) fn lay_debug_mode(&mut self, renderer: &mut flint_render::SceneRenderer) {
+        use flint_package::debug_view::{DebugChoice, ShownViews};
+        match self.launch.debug_mode {
+            Some(DebugChoice::Shading(mode)) => renderer.set_debug_mode(mode),
+            Some(DebugChoice::View(name)) => {
+                tracing::info!(target: "player", "debug view: {name}");
+                self.core
+                    .resources
+                    .get_or_insert_with(ShownViews::default)
+                    .set(name, true);
             }
-            let Some(ocean_panel) = panel
-                .as_any_mut()
-                .downcast_mut::<flint_debug_ui::OceanDebugPanel>()
-            else {
-                continue;
+            None => {}
+        }
+    }
+
+    /// The lines of every package's debug view the run shows (#1770), on
+    /// the package's live state, after the scripts' and the panels'. One
+    /// lookup a frame when none is shown.
+    fn add_debug_view_lines(&mut self) {
+        use flint_package::debug_view::{ShownViews, ViewCx};
+        let shown = match self.core.resources.get::<ShownViews>() {
+            Some(shown) if !shown.0.is_empty() => shown.clone(),
+            _ => return,
+        };
+        let Some(views) = crate::packages::registry().debug_views() else {
+            return;
+        };
+        for view in views.0.iter().filter(|v| shown.shows(v.name)) {
+            let mut cx = ViewCx {
+                world: &mut self.core.world,
+                resources: &mut self.core.resources,
+                live: true,
+                models: None,
+                out: &mut self.hud.world_lines,
             };
-            if !ocean_panel.probe_shown() {
-                continue;
-            }
-            let Some(ocean) = self
-                .core
-                .world
-                .get_id(ocean_panel.entity_name())
-                .and_then(|id| {
-                    self.core
-                        .world
-                        .get_component(id, flint_geometry::components::OCEAN)
-                })
-            else {
-                continue;
-            };
-            let lines = ocean_panel.probe_lines(ocean, time, camera_pos, forward);
-            self.hud.world_lines.extend(lines);
+            (view.draw)(&mut cx);
         }
     }
 }
@@ -1377,14 +1508,11 @@ impl super::game_core::FrameHost for PlayerApp {
                 cursor_captured: self.focus.cursor_captured,
                 scene_file_writable: self.launch.scene_file_writable,
                 note: &mut self.hud.key_note,
-                #[cfg(feature = "debug-hud")]
-                panels: &mut self.debug_panels,
-                audio: Some(&mut self.audio.engine),
-                pads: Some(super::subsystem::Pads {
-                    gilrs: &mut self.gilrs,
-                    rumble: &mut self.pad_rumble,
-                    lent: &mut self.pads_lent,
-                }),
+                pads: Some(super::subsystem::Pads::new(
+                    &mut self.gilrs,
+                    &mut self.pad_rumble,
+                    &mut self.pads_lent,
+                )),
                 quit: Some(&mut self.outcome.exit_requested),
             },
         )
@@ -1467,33 +1595,9 @@ impl super::game_core::FrameHost for PlayerApp {
         let chunk_ids: HashSet<String> = self.loaded_chunks.keys().cloned().collect();
         script.set_loaded_chunk_ids(chunk_ids);
 
-        // Where each audio_source is in its sound (#658), read every frame,
-        // paused or not: loops play on under a pause menu.
-        self.audio.sample_positions();
-        script.set_audio_clock(self.audio.sync.positions(), self.audio.output_latency());
-        // The music clock and the conducted snapshot are the music
-        // subsystem's, set at `Stage::PreScripts`, just before this
-    }
-
-    fn listener(&mut self, at: super::game_core::Listener) {
-        match at {
-            super::game_core::Listener::FirstPerson(position, yaw, pitch) => {
-                self.audio.update_listener(position, yaw, pitch);
-            }
-            // A script-driven camera (chase cam, etc.)
-            super::game_core::Listener::ScriptCamera => {
-                let cam_pos = self.camera.position;
-                let dir = flint_core::Vec3::new(
-                    self.camera.target.x - cam_pos.x,
-                    self.camera.target.y - cam_pos.y,
-                    self.camera.target.z - cam_pos.z,
-                );
-                let yaw = dir.x.atan2(dir.z);
-                let horiz = (dir.x * dir.x + dir.z * dir.z).sqrt();
-                let pitch = (-dir.y).atan2(horiz);
-                self.audio.update_listener(cam_pos, yaw, pitch);
-            }
-        }
+        // The sounds' clocks (#658, #1000) are the audio package's, the
+        // music clock and the conducted snapshot the music subsystem's:
+        // each set at `Stage::PreScripts`, just before this
     }
 
     fn host_command(&mut self, command: flint_script::context::ScriptCommand) {
@@ -1518,65 +1622,32 @@ impl super::game_core::FrameHost for PlayerApp {
         // The style field (#859), on_update's shapes and on_draw_ui's
         self.hud.style_field = self.core.script.drain_style_field();
         // The Ocean Debug panel's parity probe draws with them (#749)
-        #[cfg(feature = "debug-hud")]
-        self.add_ocean_probe_lines();
+        self.add_panel_world_lines();
+        // And each package's debug view the run shows (#1770)
+        self.add_debug_view_lines();
         // World text (ADR 0104) is laid out in the HUD's egui pass.
         self.hud.world_texts = self.core.script.drain_world_texts();
     }
 
-    fn sound(&mut self, config: &StateConfig, game_events: &[flint_runtime::GameEvent]) {
-        flint_core::scope!("sound");
-        // A late bundle (audio, #98) landed: queue what wasn't there at
-        // start. Already-loaded sounds are skipped, and an autoplay source
-        // that was waiting for its file starts on the update after its
-        // sound is decoded.
-        let generation = flint_core::vfs::generation();
-        if generation != self.audio_vfs_generation {
-            self.audio_vfs_generation = generation;
-            super::scene_loading::load_audio_from_world(
-                &self.core.world,
-                &mut self.audio,
-                &self.core.project,
-                &self.core.scene_path,
-                self.scene.preload_audio,
-                true,
-            );
-        }
-        // ...and decode it a few milliseconds a frame (#124).
-        self.audio.engine.decode_queued(AUDIO_DECODE_BUDGET);
-
-        // Audio triggers from game events (skip when paused)
-        if config.runs(AUDIO) {
-            self.audio.process_events(game_events, &self.core.world);
-            self.audio
-                .update(&mut self.core.world, self.core.clock.delta_time)
-                .ok();
-        }
+    fn late_models(&mut self) {
+        self.load_late_models();
     }
 
     fn bones_posed(&mut self) {
-        // Push skeletal bone matrices to GPU
-        if let (Some(renderer), Some(context)) = (&mut self.scene_renderer, &self.render_context) {
-            flint_core::scope!("upload_bones", self.skeletal_entity_assets.len());
+        // The motion-hold clock, before the bones go up at `Stage::Pose`
+        // (the animation package uploads them there, #1620)
+        if let Some(renderer) = &mut self.scene_renderer {
             // The clock poses held on twos tick by (#405), before the bones
             // go up: the same seconds the post time reads, so a held pose
             // and a style's boil turn on the same frame
             renderer.set_motion_time(self.core.clock.total_time);
             // ...and the emitters held entities carry (#873), which step
             // right after this, on the same clock and whole-frame rate
-            let sync = &mut self.core.particles.sync;
-            sync.set_motion_time(self.core.clock.total_time);
-            sync.set_motion_hold(renderer.effective_post_process_config().motion_hold);
-            for (entity_id, asset_name) in &self.skeletal_entity_assets {
-                if let Some(matrices) = self.core.animation.bone_matrices(entity_id) {
-                    renderer.update_bone_matrices(
-                        &context.device,
-                        &context.queue,
-                        *entity_id,
-                        asset_name,
-                        matrices,
-                    );
-                }
+            if let Some(particles) = particles_mut(&mut self.core.resources) {
+                particles.set_motion(
+                    self.core.clock.total_time,
+                    Some(renderer.effective_post_process_config().motion_hold),
+                );
             }
         }
     }
@@ -1598,10 +1669,14 @@ impl super::game_core::FrameHost for PlayerApp {
 use super::stats_view::OverlayGraph;
 
 /// The full overlay's graph and the compact one's, in points.
-#[cfg(feature = "debug-hud")]
 const GRAPH_FULL: egui::Vec2 = egui::vec2(360.0, 72.0);
-#[cfg(feature = "debug-hud")]
 const GRAPH_COMPACT: egui::Vec2 = egui::vec2(280.0, 40.0);
+
+/// F2's graph this frame, and the debug HUD that draws it.
+type GraphPart<'a, 'g> = (
+    &'a mut OverlayGraph<'g>,
+    &'a mut Box<dyn flint_package::DebugHud>,
+);
 
 /// The F2 overlay's panel: dark, a hairline edge, monospace.
 fn overlay_frame() -> egui::Frame {
@@ -1623,11 +1698,10 @@ fn overlay_area(id: &str, right_inset: f32) -> egui::Area {
         .interactable(false)
 }
 
-/// The graph, its counters and, in the full form, the bands' legend.
-#[cfg(feature = "debug-hud")]
-fn show_graph(ui: &mut egui::Ui, g: &mut OverlayGraph, full: bool) {
-    use flint_debug_ui::widgets::{band_legend, hitch_counters, GraphLayout};
-    let layout = GraphLayout {
+/// The graph, its counters and, in the full form, the bands' legend, as
+/// the debug HUD draws them from the player's frames (#1559).
+fn show_graph(ui: &mut egui::Ui, (g, hud): &mut GraphPart, full: bool) {
+    let layout = flint_package::hud::GraphLayout {
         size: if full { GRAPH_FULL } else { GRAPH_COMPACT },
         window_secs: if full {
             super::stats_view::GRAPH_SECS
@@ -1637,32 +1711,24 @@ fn show_graph(ui: &mut egui::Ui, g: &mut OverlayGraph, full: bool) {
         budget_ms: g.budget_ms,
         fps_labels: full,
     };
-    g.graph.widget.show(ui, &g.graph.frames, layout);
-    ui.add_space(3.0);
-    ui.scope(|ui| {
-        let size = if full { 10.0 } else { 9.5 };
-        ui.style_mut().override_font_id = Some(egui::FontId::monospace(size));
-        ui.set_max_width(layout.size.x);
-        hitch_counters(ui, &g.graph.counters(g.hitches), !full);
-        if full {
-            ui.style_mut().override_font_id = Some(egui::FontId::monospace(8.5));
-            band_legend(ui);
-        }
-    });
+    hud.graph(
+        ui,
+        &flint_package::hud::GraphView {
+            frames: &g.graph.frames,
+            counters: g.graph.counters(g.hitches),
+            layout,
+            full,
+        },
+    );
 }
 
 /// F2's compact form (`--stats=graph`): the graph and its counters alone.
-fn render_graph_overlay(ctx: &egui::Context, graph: Option<&mut OverlayGraph>, right_inset: f32) {
+fn render_graph_overlay(ctx: &egui::Context, graph: Option<&mut GraphPart>, right_inset: f32) {
     let Some(graph) = graph else { return };
     overlay_area("render_stats_graph", right_inset).show(ctx, |ui| {
         overlay_frame()
             .inner_margin(egui::Margin::same(7))
-            .show(ui, |ui| {
-                #[cfg(feature = "debug-hud")]
-                show_graph(ui, graph, false);
-                #[cfg(not(feature = "debug-hud"))]
-                let _ = (ui, graph);
-            });
+            .show(ui, |ui| show_graph(ui, graph, false));
     });
 }
 
@@ -1672,9 +1738,10 @@ fn render_graph_overlay(ctx: &egui::Context, graph: Option<&mut OverlayGraph>, r
 fn render_stats_overlay(
     ctx: &egui::Context,
     stats: &flint_render::RenderStats,
+    last_gpu_objects: Option<(f64, flint_render::gpu_counts::GpuCalls)>,
     style_targets: &[String],
     gpu: &str,
-    graph: Option<&mut OverlayGraph>,
+    graph: Option<&mut GraphPart>,
     right_inset: f32,
 ) {
     use flint_render::format_count;
@@ -1692,13 +1759,10 @@ fn render_stats_overlay(
             ui.separator();
 
             // Frame times, a bar a frame, and the hitches (#1078)
-            #[cfg(feature = "debug-hud")]
             if let Some(graph) = graph {
                 show_graph(ui, graph, true);
                 ui.separator();
             }
-            #[cfg(not(feature = "debug-hud"))]
-            let _ = graph;
 
             // Core metrics
             ui.horizontal(|ui| {
@@ -1717,6 +1781,19 @@ fn render_stats_overlay(
 
             ui.separator();
 
+            // GPU objects created this frame (#1091): zero on a steady
+            // frame, amber when not, and the last frame that made any
+            for row in super::stats_view::gpu_alloc_rows(stats, last_gpu_objects) {
+                let color = match row.tone {
+                    super::stats_view::Tone::Calm => egui::Color32::from_gray(200),
+                    super::stats_view::Tone::Quiet => egui::Color32::from_gray(136),
+                    super::stats_view::Tone::Alert => egui::Color32::from_rgb(245, 166, 35),
+                };
+                ui.colored_label(color, row.text);
+            }
+
+            ui.separator();
+
             // Breakdown
             if stats.culled_draws > 0 {
                 ui.label(format!(
@@ -1729,30 +1806,37 @@ fn render_stats_overlay(
             if stats.skinned_draws > 0 {
                 ui.label(format!("Skinned: {}", stats.skinned_draws));
             }
-            ui.label(format!(
-                "Terrain: {}/{} chunks",
-                stats.terrain_draws, stats.terrain_total_chunks
-            ));
             if stats.transparent_draws > 0 {
                 ui.label(format!("Transparent: {}", stats.transparent_draws));
             }
             if stats.billboard_draws > 0 {
                 ui.label(format!("Billboards: {}", stats.billboard_draws));
             }
-            if stats.particle_draws > 0 {
+            // Each render feature kind's draws (#1738: particles'; #1740:
+            // the terrain's chunks), and what a feature's place lists (#1665:
+            // sprite batches)
+            for kind in &stats.kinds {
                 ui.label(format!(
-                    "Particles: {} ({} inst)",
-                    stats.particle_draws,
-                    format_count(stats.particle_instances)
+                    "{}: {} ({} tris)",
+                    kind.name,
+                    kind.draws,
+                    format_count(kind.triangles)
                 ));
             }
-            if stats.sprite_batches > 0 {
-                ui.label(format!("Sprites: {}", stats.sprite_batches));
-            }
-            if stats.grass_instances > 0 {
+            // A feature's listed draw's instances (#1742: the grass package's tufts)
+            for kind in stats.kinds.iter().filter(|k| k.instances > 0) {
                 ui.label(format!(
-                    "Grass: {} inst",
-                    format_count(stats.grass_instances)
+                    "{}: {} inst",
+                    kind.name,
+                    format_count(kind.instances)
+                ));
+            }
+            // Repeated meshes drawn a batch at a time (#1824)
+            if stats.instanced_batches > 0 {
+                ui.label(format!(
+                    "Instanced: {} copies in {} draws",
+                    format_count(stats.instanced_copies),
+                    stats.instanced_batches
                 ));
             }
             // Style chain memory (#302): every target, and how
@@ -1786,7 +1870,12 @@ fn render_stats_overlay(
             ui.colored_label(egui::Color32::from_gray(170), gpu);
 
             // GPU time per phase (ADR 0108), where the device can time
-            if !stats.gpu_passes.is_empty() {
+            if let (true, Some(why)) = (!stats.gpu_passes.is_empty(), stats.gpu_timestamps.why()) {
+                // Zeros that look like an answer are worse than none (#1316)
+                ui.label(flint_render::TIMESTAMPS_UNAVAILABLE);
+                ui.colored_label(egui::Color32::from_gray(170), format!("  {why}"));
+                ui.separator();
+            } else if !stats.gpu_passes.is_empty() {
                 ui.label(format!("GPU: {:.2}ms", stats.gpu_frame_ms));
                 for pass in &stats.gpu_passes {
                     ui.colored_label(
@@ -1823,6 +1912,29 @@ pub(crate) fn numbered_capture_path(base: &std::path::Path, n: u32) -> std::path
         .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_else(|| "png".to_string());
     base.with_file_name(format!("{stem}_{n:04}.{ext}"))
+}
+
+/// The run's particles, when the particles package is in it (#1622): the
+/// system its `run_resources` put in, reached through the kernel's point.
+pub(super) fn particles_mut(
+    resources: &mut flint_package::Resources,
+) -> Option<&mut dyn flint_package::particles::ParticleSource> {
+    let point = crate::packages::registry().point::<flint_package::particles::Particles>()?;
+    (point.of_mut)(resources)
+}
+
+/// Lend the run's particles, as packed last, to the frame's feature inputs
+/// (#1738); none without the package.
+pub(super) fn lend_particles<'a>(
+    resources: &'a flint_package::Resources,
+    inputs: &mut flint_render::feature::FeatureInputs<'a>,
+) {
+    if let Some(particles) = crate::packages::registry()
+        .point::<flint_package::particles::Particles>()
+        .and_then(|point| (point.of)(resources))
+    {
+        particles.lend(inputs);
+    }
 }
 
 #[cfg(test)]

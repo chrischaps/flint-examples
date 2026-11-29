@@ -20,21 +20,79 @@ impl SceneRenderer {
         self.debug_state.mode = mode;
     }
 
+    /// Skip or repeat parts of every frame from now on, by label (#1317,
+    /// [`crate::pass_knobs`]): what `--skip-pass` / `--repeat-pass` and the
+    /// web's `?skip_pass=` / `?repeat_pass=` hand over. Empty knobs, or
+    /// `None`, draw every part once, as a renderer that was never told.
+    pub fn set_pass_knobs(&mut self, knobs: Option<crate::pass_knobs::PassKnobs>) {
+        self.pass_knobs = knobs
+            .filter(|k| !k.is_empty())
+            .map(|k| Box::new(crate::pass_knobs::KnobRun::new(k)));
+    }
+
+    /// The knobs set, if any.
+    pub fn pass_knobs(&self) -> Option<&crate::pass_knobs::PassKnobs> {
+        self.pass_knobs.as_deref().map(|run| &run.knobs)
+    }
+
+    /// How many times a host's own part named `label` (the player's `UI`)
+    /// should record its work this frame: 0 skipped, else 1, or the
+    /// repeat asked unless `refuse` says why it can't be (#1317).
+    pub fn pass_times(&mut self, label: &'static str, refuse: Option<&str>) -> u32 {
+        match self.pass_knobs.as_deref_mut() {
+            None => 1,
+            Some(run) => run.times(label, refuse),
+        }
+    }
+
     /// Collect rendering statistics for the current frame.
     ///
     /// Timing (`fps`, `frame_time_ms`) and `resolution` are left at zero —
     /// the caller fills these from their own timing and context.
     /// `scene_resolution` is the renderer's own.
-    pub fn collect_stats(&self) -> crate::render_stats::RenderStats {
-        use crate::grass_pipeline::BLADE_INDEX_COUNT;
+    /// Whether the last frame drew any of `entities` (#1191, a playtest's
+    /// `frame draws`, which asks of an entity and its descendants: a
+    /// model's nodes): `None` when the draw list holds nothing of them,
+    /// `Some(false)` when every draw they have was culled (frustum, level
+    /// of detail, draw distance, hidden). Read after a frame is encoded,
+    /// before the next `prepare` rebuilds the list. A draw with no bounds
+    /// (a procedural box, a wireframe) is never culled (ADR 0074).
+    pub fn entities_drawn(&self, entities: &[flint_core::EntityId]) -> Option<bool> {
+        let mut found = None;
+        let ours = |i: &&DrawItem| i.entity.is_some_and(|e| entities.contains(&e));
+        for item in self.draws.iter().filter(ours) {
+            if item.drawn() {
+                return Some(true);
+            }
+            found = Some(false);
+        }
+        found
+    }
 
+    /// Whether style `name` reached the last frame (#1191, a playtest's
+    /// `frame style`): post-processing on, the style on over the frame or
+    /// for an entity asking for it, and a blend and reveal that leave some
+    /// of it in the picture. `None` for a name no registered style has.
+    pub fn style_drawn(&self, name: &str) -> Option<bool> {
+        let style = self.styles().find(name)?;
+        let config = self.effective_post_process_config();
+        Some(
+            config.enabled
+                && style.is_on(config, &self.style_mask.ids)
+                && config.styles.shows_in(name, config),
+        )
+    }
+
+    pub fn collect_stats(&self) -> crate::render_stats::RenderStats {
         // One walk over the list: what each kind counts as
-        let (mut entity_draws, mut skinned_draws, mut echo_draws) = (0u32, 0u32, 0u32);
+        let (mut entity_draws, mut skinned_draws) = (0u32, 0u32);
         let (mut blended_draws, mut billboard_draws, mut culled_draws) = (0u32, 0u32, 0u32);
         let mut triangles: u32 = 0;
         // What casts into the shadow cascades (ADR 0100), as an estimate:
         // the opaque statics and the skinned meshes the shadow pass takes
         let (mut shadow_casters, mut shadow_caster_triangles) = (0u32, 0u32);
+        // Each feature kind's draws and triangles (#1738), in kind order
+        let mut kinds: Vec<crate::render_stats::KindStats> = Vec::new();
         for item in self.draws.iter() {
             let opaque = item.blend == Blend::Opaque;
             match &item.draw {
@@ -51,69 +109,91 @@ impl SceneRenderer {
                         blended_draws += 1;
                     }
                 }
-                Draw::Skinned(d) => {
-                    triangles += d.index_count / 3;
-                    if opaque {
-                        skinned_draws += 1;
-                    } else {
-                        blended_draws += 1;
-                    }
-                    if item.casts_shadow && (opaque || d.soft_edge_only) {
-                        shadow_casters += 1;
-                        shadow_caster_triangles += d.index_count / 3;
-                    }
-                }
-                Draw::Echo(d) => {
-                    triangles += d.index_count / 3;
-                    echo_draws += 1;
-                    blended_draws += 1;
-                }
                 // Each a fixed quad (2 triangles)
                 Draw::Billboard(_) => {
                     billboard_draws += 1;
                     triangles += 2;
                 }
-                // Every chunk, and the visible ones as draw calls below
-                Draw::Terrain(n) => {
-                    let chunk = self.terrain.draws.get(*n as usize);
-                    let t = chunk.map_or(0, |d| d.index_count / 3);
+                // A feature's: by its kind's blend, and as it casts (ADR 0141)
+                Draw::Feature(_) if !item.drawn() => culled_draws += 1,
+                Draw::Feature(d) => {
+                    let t = d.mesh.as_ref().map_or(d.triangles, |m| m.index_count / 3);
                     triangles += t;
-                    shadow_caster_triangles += t;
+                    match kinds.iter_mut().find(|k| k.name == d.answers.name) {
+                        Some(k) => {
+                            k.draws += 1;
+                            k.triangles += t;
+                        }
+                        None => kinds.push(crate::render_stats::KindStats {
+                            name: d.answers.name.to_string(),
+                            draws: 1,
+                            triangles: t,
+                            instances: 0,
+                        }),
+                    }
+                    // An opaque posed mesh is a skinned draw (rig's, #1744)
+                    let posed = d.mesh.as_ref().is_some_and(|m| m.bones.is_some());
+                    if opaque && posed {
+                        skinned_draws += 1;
+                    } else if opaque {
+                        entity_draws += 1;
+                    } else {
+                        blended_draws += 1;
+                    }
+                    use crate::feature::Redraw;
+                    if item.casts_shadow
+                        && matches!(d.answers.shadow, Redraw::AsMesh | Redraw::AsSkinned)
+                    {
+                        shadow_casters += 1;
+                        shadow_caster_triangles += t;
+                    }
                 }
-                // Counted from the upload below
-                Draw::Particles(_) => {}
             }
         }
-        let terrain_draws = self.terrain.visible_chunks;
         let transparent_draws = blended_draws;
-        let particle_draws = self.particle_draws.len() as u32;
-        let sprite_batches = self.sprite2d_batches.len() as u32;
-        let grass_draw_calls = if self.grass.drawing { 1u32 } else { 0 };
 
-        let draw_calls = entity_draws
+        // What a feature's band places list (#1665: the sprite package's
+        // batches; #1742: the grass package's blades, with its tufts as
+        // `instances`), a row of `kinds` by what they draw
+        let mut listed_draws = 0u32;
+        for &(_, slot) in self.draws.order() {
+            self.features.listed_at(slot, |l| {
+                listed_draws += 1;
+                triangles += l.triangles;
+                match kinds.iter_mut().find(|k| k.name == l.what) {
+                    Some(k) => {
+                        k.draws += 1;
+                        k.triangles += l.triangles;
+                        k.instances += l.instances;
+                    }
+                    None => kinds.push(crate::render_stats::KindStats {
+                        name: l.what.to_string(),
+                        draws: 1,
+                        triangles: l.triangles,
+                        instances: l.instances,
+                    }),
+                }
+            });
+        }
+
+        // A batch's copies are one draw (#1824)
+        let (instanced_batches, instanced_copies) = self.instancing.scene_drawn;
+        let draw_calls = (entity_draws - instanced_copies.min(entity_draws))
+            + instanced_batches
             + skinned_draws
-            + terrain_draws
             + transparent_draws
             + billboard_draws
-            + particle_draws
-            + sprite_batches
-            + grass_draw_calls;
+            + listed_draws;
 
-        // Particles: instanced quads (2 triangles per instance)
-        let particle_instances: u32 = self.particle_draws.iter().map(|d| d.instance_count).sum();
-        triangles += particle_instances * 2;
-        // Sprites: instanced quads (2 triangles per instance)
-        let sprite_instances: u32 = self.sprite2d_batches.iter().map(|b| b.instance_count).sum();
-        triangles += sprite_instances * 2;
-        // Grass: BLADE_INDEX_COUNT indices per instance
-        triangles += self.grass.instance_count * BLADE_INDEX_COUNT / 3;
-
-        // Shadow stats: estimate as main pass × the layers drawn (the
-        // cascades, and a spot's, #504), counting only the draws that cast
-        // (ADR 0100)
-        let cascade_count = self.shadow_layers_drawn();
-        let shadow_entity_draws = shadow_casters + terrain_draws;
-        let shadow_draw_calls = shadow_entity_draws * cascade_count;
+        // Shadow stats: estimate as main pass × the views drawn (the
+        // cascades, a spot's, #504, and a point light's six faces, #1112),
+        // counting only the draws that cast (ADR 0100)
+        let cascade_count = self.shadow_views_drawn();
+        let shadow_entity_draws = shadow_casters;
+        // less the batched copies the views drew, plus their batch draws (#1824)
+        let (shadow_batches, shadow_copies) = self.instancing.shadow_drawn;
+        let shadow_draw_calls =
+            (shadow_entity_draws * cascade_count).saturating_sub(shadow_copies) + shadow_batches;
         let shadow_triangles = shadow_caster_triangles * cascade_count;
 
         let style_memory = self.style_target_summary();
@@ -124,20 +204,16 @@ impl SceneRenderer {
         crate::render_stats::RenderStats {
             draw_calls,
             triangles,
-            echo_draws,
+            echo_draws: 0,
             entity_draws,
             culled_draws,
             lod_culled_draws: self.lod_culled,
             skinned_draws,
-            terrain_draws,
-            terrain_total_chunks: self.terrain.total_chunks,
             transparent_draws,
             billboard_draws,
-            particle_draws,
-            particle_instances,
-            sprite_batches,
-            grass_instances: self.grass.instance_count,
-            grass_draw_calls,
+            kinds,
+            instanced_batches,
+            instanced_copies,
             shadow_draw_calls,
             shadow_triangles,
             gpu_passes: self
@@ -149,11 +225,73 @@ impl SceneRenderer {
                 .gpu_timer
                 .as_ref()
                 .map_or(0.0, |t| t.timings().frame_ms),
+            gpu_timestamps: self.gpu_timestamps(),
             scene_resolution: self.scene_size().into(),
             style_targets: style_memory.count,
             style_target_bytes: style_memory.bytes,
             full_size_targets: style_memory.full_size + fxaa_target,
+            gpu_calls: self.frame_gpu_calls,
+            gpu_memory: self.gpu_memory(),
             ..Default::default()
+        }
+    }
+
+    /// What the last frame created and wrote on the GPU (#1091): the
+    /// process's counted calls between the last two
+    /// [`frame_submitted`](Self::frame_submitted)s.
+    pub fn frame_gpu_calls(&self) -> crate::gpu_counts::GpuCalls {
+        self.frame_gpu_calls
+    }
+
+    /// The process's running totals as of the last
+    /// [`frame_submitted`](Self::frame_submitted), the frames this renderer
+    /// submitted, and how many of them created any GPU object (#1091): a
+    /// readout's window is the difference of two.
+    pub fn gpu_calls_reading(&self) -> (crate::gpu_counts::GpuCalls, u64, u64) {
+        (self.gpu_calls_at, self.gpu_frames.0, self.gpu_frames.1)
+    }
+
+    /// The texture memory this renderer knows it holds, by class, and its
+    /// mesh buffers (#1091). A walk of its own fields, no GPU call and no
+    /// allocation: cheap enough to ask every frame F2 shows. What it
+    /// doesn't know (uniform buffers, a style's own small textures, egui's)
+    /// is in [`gpu_counts::device_memory`](crate::gpu_counts::device_memory).
+    pub fn gpu_memory(&self) -> crate::gpu_counts::GpuMemory {
+        use crate::gpu_counts::bytes_of;
+        let post = self.postprocess_resources.as_ref();
+        let scene_targets = post.map_or(0, |r| r.scene_target_bytes())
+            + self.msaa.bytes()
+            + self
+                .scaled_depth
+                .as_ref()
+                .map_or(0, |d| bytes_of(&d.texture))
+            // The render features' own (#1741: the ocean's grab copies)
+            + self
+                .features
+                .list
+                .iter()
+                .flat_map(|f| f.targets())
+                .map(|(_, t)| bytes_of(&t))
+                .sum::<u64>();
+        let mesh_buffers = self.mesh_cache.buffer_bytes()
+            + self
+                .box_mesh_cache
+                .values()
+                .map(|b| b.vertex_buffer.size() + b.index_buffer.size())
+                .sum::<u64>();
+        crate::gpu_counts::GpuMemory {
+            scene_targets,
+            style_targets: self.style_target_summary().bytes,
+            shadow_maps: self
+                .shadow_pass
+                .as_ref()
+                .map_or(0, |s| bytes_of(&s.shadow_texture)),
+            model_textures: self.texture_cache.as_ref().map_or(0, |t| t.bytes()),
+            glyph_atlases: self
+                .postprocess_pipeline
+                .as_ref()
+                .map_or(0, |p| p.styles.glyph_atlas_bytes()),
+            mesh_buffers,
         }
     }
 
@@ -184,13 +322,26 @@ impl SceneRenderer {
         self.gpu_timer.is_some()
     }
 
-    /// The newest frame's GPU busy time read back since the last call, ms,
-    /// unsmoothed ([`GpuTimer::take_latest_frame_ms`]); `None` while timing
-    /// is off or when no read-back came in.
+    /// Whether the timer's timestamps read as pass times (#1316);
+    /// `Unchecked` while timing is off.
+    pub fn gpu_timestamps(&self) -> crate::gpu_timer::TimestampHealth {
+        self.gpu_timer
+            .as_ref()
+            .map(|t| t.timestamps())
+            .unwrap_or_default()
+    }
+
+    /// Each frame's GPU busy time read back since the last call, ms,
+    /// unsmoothed, with the index it was resolved under
+    /// ([`GpuTimer::take_frame_times`]); empty while timing is off or when
+    /// no read-back came in.
     ///
-    /// [`GpuTimer::take_latest_frame_ms`]: crate::GpuTimer::take_latest_frame_ms
-    pub fn take_gpu_frame_ms(&mut self) -> Option<f32> {
-        self.gpu_timer.as_mut()?.take_latest_frame_ms()
+    /// [`GpuTimer::take_frame_times`]: crate::GpuTimer::take_frame_times
+    pub fn take_gpu_frame_times(&mut self) -> impl Iterator<Item = crate::GpuFrameTime> + '_ {
+        self.gpu_timer
+            .as_mut()
+            .into_iter()
+            .flat_map(|t| t.take_frame_times())
     }
 
     /// The timer, while timing is on, for a host to time its own work (its
@@ -201,6 +352,39 @@ impl SceneRenderer {
     /// [`GpuTimer::end`]: crate::GpuTimer::end
     pub fn gpu_timer_mut(&mut self) -> Option<&mut crate::gpu_timer::GpuTimer> {
         self.gpu_timer.as_mut()
+    }
+
+    /// The scene pass's draws one frame times at most
+    /// ([`DrawControls::time_draws`](super::DrawControls::time_draws), #1203).
+    pub const DRAW_TIME_BATCH: usize = super::draw_times::BATCH;
+
+    /// The device features per-draw times need: timestamps, and timestamps
+    /// inside a pass.
+    pub const DRAW_TIME_FEATURES: wgpu::Features = super::draw_times::FEATURES;
+
+    /// The draws a pixel at which the overdraw heat map reaches its last
+    /// colour (#1203); each colour before it is half the draws.
+    pub const OVERDRAW_HEAT_TOP: u32 = super::overdraw::HEAT_TOP;
+
+    /// Read the draw times the last submitted frame took (#1203), waiting
+    /// for its GPU, into the times gathered since the last
+    /// [`reset_draw_times`](Self::reset_draw_times), which the next
+    /// described frame lays on its scene draws. `None` when that frame timed
+    /// nothing; it says how many draws the scene pass listed, so a host can
+    /// time the rest a batch a frame.
+    pub fn read_draw_times(&mut self, device: &wgpu::Device) -> Option<crate::DrawTimesRead> {
+        self.draw_times.read(device)
+    }
+
+    /// Why the last frame's asked-for draw times timed nothing (a device
+    /// without `TIMESTAMP_QUERY_INSIDE_PASSES`).
+    pub fn draw_times_refused(&self) -> Option<&'static str> {
+        self.draw_times.refused()
+    }
+
+    /// Forget the gathered draw times.
+    pub fn reset_draw_times(&mut self) {
+        self.draw_times.reset();
     }
 
     /// End the frame's GPU timing: pick up the times read back so far and
@@ -292,5 +476,54 @@ impl SceneRenderer {
     /// Enable or disable tone mapping
     pub fn set_tonemapping(&mut self, enabled: bool) {
         self.tonemapping_enabled = enabled;
+    }
+}
+
+/// The editors' overlays and backdrop, and whether the depth is ready for
+/// what a host draws over the frame (here since #1738, from the particle
+/// bridge they shared a file with).
+impl SceneRenderer {
+    /// Editor/gizmo overlay: a line-list mesh drawn on top of the scene
+    /// regardless of debug mode (unlike the skeleton overlay).
+    pub fn set_debug_overlay(&mut self, device: &wgpu::Device, mesh: &crate::primitives::Mesh) {
+        self.debug_overlay_draws.clear();
+        if mesh.indices.is_empty() {
+            return;
+        }
+        let tex_cache = self.texture_cache.as_ref().expect("texture cache");
+        let draw: DrawCall = Self::create_draw_call(
+            device,
+            &self.layouts,
+            mesh,
+            true,
+            TransformUniforms::new(),
+            MaterialUniforms::procedural(),
+            tex_cache,
+        );
+        self.debug_overlay_draws.push(draw);
+    }
+
+    pub fn clear_debug_overlay(&mut self) {
+        self.debug_overlay_draws.clear();
+    }
+
+    /// Whether, once `render` returns, the context's depth view holds the
+    /// frame's scene depth, single sample, for overlays drawn against it
+    /// such as world text (ADR 0104). It doesn't with MSAA and no HDR
+    /// chain, where the multisampled depth is never resolved.
+    pub fn frame_depth_ready(&self) -> bool {
+        let has_postprocess =
+            self.postprocess_pipeline.is_some() && self.postprocess_resources.is_some();
+        !self.device_lost && (has_postprocess || self.pipelines.samples() == 1)
+    }
+
+    /// Background colour of the main pass (linear RGBA). Editors use this
+    /// to review alpha-blended effects against light and dark backdrops.
+    pub fn set_clear_color(&mut self, rgba: [f32; 4]) {
+        self.clear_color = rgba;
+    }
+
+    pub fn clear_color(&self) -> [f32; 4] {
+        self.clear_color
     }
 }

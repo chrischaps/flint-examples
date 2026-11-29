@@ -39,7 +39,7 @@ mod viewer;
 mod window;
 
 use super::read::Capture;
-use super::trace::Trace;
+use crate::commands::trace::Trace;
 use crate::output;
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
@@ -101,7 +101,8 @@ pub struct OpenArgs {
     pub schemas: Vec<String>,
     /// A screenshot's pointer, in points (`900,420`): what the readout
     /// reads
-    #[arg(long, value_name = "X,Y", value_parser = parse_point, hide = true)]
+    #[arg(long, value_name = "X,Y", value_parser = parse_point, hide = true,
+          allow_hyphen_values = true)]
     pub hover: Option<[f32; 2]>,
     #[command(flatten)]
     pub trace: TraceOpenArgs,
@@ -171,7 +172,7 @@ fn open_path(path: &Path) -> Result<window::Opened> {
     if named_json {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {shown}"))?;
         if Trace::looks_like(&text) {
-            let trace = Trace::read(&text).with_context(|| shown.clone())?;
+            let trace = Trace::parse(text.as_bytes(), &shown)?;
             return Ok(window::Opened {
                 capture: None,
                 trace: Some((trace, shown)),
@@ -226,6 +227,10 @@ pub fn run(args: OpenArgs) -> Result<()> {
             draws: args.draws,
             skip: args.skip.clone(),
             outline: args.outline.clone(),
+            // The window shows a capture's draw times (#1203) but doesn't
+            // take them: `flint frame replay --draw-times`, then open that
+            draw_times: false,
+            overdraw: false,
         }),
         scene: args.scene.clone(),
         schemas: args.schemas.clone(),

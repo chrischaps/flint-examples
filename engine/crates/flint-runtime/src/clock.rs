@@ -91,6 +91,17 @@ impl GameClock {
         self.pace_debt = 0.0;
     }
 
+    /// The wall clock starts again from now, without stepping the next
+    /// tick nothing: for a host that ran frames of its own on
+    /// [`advance_by`](Self::advance_by) before its first wall-clock frame
+    /// (a scene's prewarm, #1760). The next tick steps the wall time since
+    /// this call, or `frame_step` when one is set.
+    pub fn restart_wall(&mut self) {
+        self.first_tick = false;
+        self.last_instant = Instant::now();
+        self.pace_debt = 0.0;
+    }
+
     /// Advance the clock. Call once per frame.
     pub fn tick(&mut self) {
         let now = Instant::now();
@@ -119,6 +130,15 @@ impl GameClock {
         self.delta_time = dt * self.time_scale;
         self.total_time += self.delta_time;
         self.accumulator += self.delta_time;
+    }
+
+    /// One frame of `raw` wall seconds the caller measured itself, paced,
+    /// clamped and accumulated as [`tick`](Self::tick) would: for a host
+    /// that times its frames on its own clock and wants them judged by how
+    /// long they stood on screen (the scene viewer's F2 graph, #1110).
+    pub fn advance_wall(&mut self, raw: f64) {
+        self.first_tick = false;
+        self.advance(raw);
     }
 
     /// One frame of `raw` wall seconds: pace it, clamp it, accumulate it.
@@ -317,6 +337,18 @@ mod tests {
         let mut unpaced = paced(None);
         unpaced.advance(0.006);
         assert_eq!(unpaced.paced_delta_time(), None);
+    }
+
+    /// A host's own wall times are paced from the first: no tick skipped.
+    #[test]
+    fn a_callers_wall_times_are_paced_as_ticks_are() {
+        let mut clock = paced(Some(HZ60));
+        for raw in bursts(40) {
+            clock.advance_wall(raw);
+            let paced = clock.paced_delta_time().unwrap();
+            assert!((paced - HZ60).abs() < 1e-9, "{paced}");
+        }
+        assert!((clock.total_time - 40.0 * HZ60).abs() < 0.1);
     }
 
     /// A page drawing one 120 Hz refresh in four (#140) steps 33.3 ms,

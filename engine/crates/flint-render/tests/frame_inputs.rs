@@ -5,12 +5,14 @@
 //!
 //! These need a GPU adapter. Without one each test prints a note and passes.
 
+#![allow(clippy::disallowed_methods)] // the test's own targets and read-backs, not the renderer's, so uncounted (#1091)
+
 mod shared_gpu;
 
+use flint_core::field_frame::BoilFrame;
 use flint_core::world_line::WorldLine;
 use flint_ecs::FlintWorld;
 use flint_render::{Camera, FrameInputs, RendererConfig, SceneBinding, SceneRenderer};
-use flint_wooze::BoilFrame;
 use std::path::PathBuf;
 
 const SIZE: u32 = 96;
@@ -63,6 +65,8 @@ fn gpu() -> Option<Gpu> {
 }
 
 impl Gpu {
+    /// A renderer with the terrain package's feature (#1740), which draws
+    /// the terrain the package's binder builds, as every host's does.
     fn renderer(&self) -> SceneRenderer {
         SceneRenderer::new_headless(
             self.device,
@@ -70,7 +74,26 @@ impl Gpu {
             FORMAT,
             SIZE,
             SIZE,
-            RendererConfig::default(),
+            RendererConfig {
+                features: vec![Box::new(flint_terrain::render::TerrainFeature::new())],
+                ..Default::default()
+            },
+        )
+    }
+
+    /// A renderer with the sprite package's feature, which reads a scene's
+    /// sprites and their 2D UI (#1665), as a host gives it one.
+    fn renderer_with_sprites(&self) -> SceneRenderer {
+        SceneRenderer::new_headless(
+            self.device,
+            self.queue,
+            FORMAT,
+            SIZE,
+            SIZE,
+            RendererConfig {
+                features: vec![Box::new(flint_sprite::SpriteFeature::new())],
+                ..Default::default()
+            },
         )
     }
 
@@ -158,7 +181,7 @@ fn boxed(world: &mut FlintWorld, name: &str, half: f64) {
 /// The fixture scene whose folder the terrain's heightmap is found from.
 fn fixture_scene() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/scenes/style_terrain.scene.toml")
+        .join("../../tests/fixtures/scenes/terrain_grass.scene.toml")
 }
 
 /// A world with one heightmap terrain, 80 m square around the origin,
@@ -197,8 +220,17 @@ fn a_bound_scene_draws_its_terrain_masked_and_the_next_forgets_it() {
     let (mut world, ground) = terrain_world();
     let binding = SceneBinding::for_scene(&fixture_scene());
     let mut renderer = gpu.renderer();
-    let bound = renderer.bind_scene(gpu.device, gpu.queue, &world, &binding);
-    let terrain = bound.terrain.expect("the scene's terrain loaded");
+    // The terrain package builds the terrain after the bind (#1615), as
+    // every host does
+    let mut bound = renderer.bind_scene(gpu.device, gpu.queue, &world, &binding);
+    let terrain = flint_terrain::scene::bind_terrain(
+        &mut renderer,
+        gpu.device,
+        gpu.queue,
+        &mut world,
+        &mut bound,
+    )
+    .expect("the scene's terrain loaded");
     assert_eq!(terrain.entity, ground);
     assert_eq!(terrain.heightmap_size, (257, 257));
     let plain = gpu.frame(&mut renderer, &world, &FrameInputs::default());
@@ -221,9 +253,16 @@ fn a_bound_scene_draws_its_terrain_masked_and_the_next_forgets_it() {
     );
 
     // The next scene has no terrain: nothing of this one's is drawn
-    let empty = FlintWorld::new();
-    let bound = renderer.bind_scene(gpu.device, gpu.queue, &empty, &binding);
-    assert!(bound.terrain.is_none() && bound.grass.is_none());
+    let mut empty = FlintWorld::new();
+    let mut bound = renderer.bind_scene(gpu.device, gpu.queue, &empty, &binding);
+    let terrain = flint_terrain::scene::bind_terrain(
+        &mut renderer,
+        gpu.device,
+        gpu.queue,
+        &mut empty,
+        &mut bound,
+    );
+    assert!(terrain.is_none());
     let after = gpu.frame(&mut renderer, &empty, &FrameInputs::default());
     let mut fresh = gpu.renderer();
     fresh.bind_scene(gpu.device, gpu.queue, &empty, &binding);
@@ -234,9 +273,11 @@ fn a_bound_scene_draws_its_terrain_masked_and_the_next_forgets_it() {
     );
 }
 
-/// #802: the renderer reads sprites, their 2D UI, materials and the terrain
-/// through the typed view, so a wrong type or an unknown choice is reported
-/// once by entity, component and field, however many frames read it.
+/// #802: the renderer reads materials, the sprite package's feature sprites
+/// and their 2D UI (#1665), and the terrain package the terrain (#1615),
+/// through the typed view, so a wrong
+/// type or an unknown choice is reported once by entity, component and field,
+/// however many frames read it.
 #[test]
 fn a_mistake_in_a_sprite_its_ui_a_material_or_the_terrain_is_said_once() {
     let Some(gpu) = gpu() else {
@@ -274,8 +315,15 @@ fn a_mistake_in_a_sprite_its_ui_a_material_or_the_terrain_is_said_once() {
     );
 
     let binding = SceneBinding::for_scene(&fixture_scene());
-    let mut renderer = gpu.renderer();
-    renderer.bind_scene(gpu.device, gpu.queue, &world, &binding);
+    let mut renderer = gpu.renderer_with_sprites();
+    let mut bound = renderer.bind_scene(gpu.device, gpu.queue, &world, &binding);
+    flint_terrain::scene::bind_terrain(
+        &mut renderer,
+        gpu.device,
+        gpu.queue,
+        &mut world,
+        &mut bound,
+    );
     for _ in 0..3 {
         gpu.frame(&mut renderer, &world, &FrameInputs::default());
     }

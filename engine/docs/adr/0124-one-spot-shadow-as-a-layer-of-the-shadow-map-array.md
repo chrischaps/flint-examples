@@ -73,7 +73,8 @@ grass, volumetric, ocean).
   `SpotLight` would do it; the issue asked for one, and one keeps the cost
   of a scene that asks to one depth pass.
 - **Point lights (cube maps).** Six faces, a cube or six-layer view and a
-  different lookup; a later step (#1112).
+  different lookup; a later step (#1112), taken in ADR 0132 as a six-face
+  atlas in one more layer.
 
 ## Consequences
 
@@ -98,4 +99,4 @@ grass, volumetric, ocean).
   `casting_spot`), `scene_renderer/render_passes.rs` (`render_shadow_pass`),
   `spot_shadow_factor` in `shader.wgsl`, `skinned_shader.wgsl`,
   `terrain_shader.wgsl`.
-- Book: [Lighting](../book/src/concepts/lighting.md), "Spot light shadows".
+- Book: [Lighting](https://docs.chaps.dev/flint/concepts/lighting.html), "Spot light shadows".

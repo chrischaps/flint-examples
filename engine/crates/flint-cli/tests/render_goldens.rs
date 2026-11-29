@@ -1,5 +1,8 @@
-//! The stylize goldens (#271): `flint goldens
-//! tests/golden/stylize.goldens.toml`, through the real binary. Every
+//! The goldens (#271), through the real binary: `flint goldens` with no
+//! manifest, which runs every list of the engine (#1745): the kernel's,
+//! `tests/golden/stylize.goldens.toml`, and each package's,
+//! `packages/<name>/goldens/<name>.goldens.toml`, with `--require-packages`,
+//! since this test's build has every package. Every
 //! registered style (full-screen ASCII at 1x, 2x and MSAA 4, per-entity
 //! ASCII, the entity style mask, invert, Kuwahara) is rendered
 //! and compared with its checked-in PNG; the tolerance is the manifest's
@@ -43,12 +46,15 @@ fn run_dir(stem: &str) -> PathBuf {
 }
 
 #[test]
-fn stylize_goldens_hold() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/stylize.goldens.toml");
+fn every_golden_list_holds() {
     let (out, keep) = goldens_out_dir();
     eprintln!("goldens out-dir: {}", out.display());
     let mut cmd = Command::new(FLINT);
-    cmd.arg("goldens").arg(&manifest).arg("--out-dir").arg(&out);
+    cmd.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .arg("goldens")
+        .arg("--require-packages")
+        .arg("--out-dir")
+        .arg(&out);
     if flint_core::env::BLESS.flag() == Some(true) {
         cmd.arg("--bless");
     }
@@ -61,7 +67,7 @@ fn stylize_goldens_hold() {
     eprintln!("{text}");
     assert!(
         run.status.success(),
-        "stylize goldens drifted:\n{text}\nrenders, diffs and index.html kept in {}",
+        "goldens drifted:\n{text}\nrenders, diffs and index.html kept in {}",
         out.display()
     );
     if !keep {
@@ -80,7 +86,7 @@ fn help(command: &str) -> String {
     String::from_utf8_lossy(&run.stdout).into_owned()
 }
 
-/// #327: `goldens` and `music render` (once `render-suite`) are two
+/// #327: `goldens` and `music render` (once both `render-suite`) are two
 /// commands, and each one's `--help` lists only its own flags.
 #[test]
 fn goldens_and_music_each_list_only_their_own_flags() {
@@ -130,34 +136,29 @@ fn goldens_and_music_each_list_only_their_own_flags() {
     assert!(music.contains("flint goldens"), "{music}");
 }
 
-/// #327: the old spelling, `render-suite <x>.goldens.toml` with golden
-/// flags, still runs the goldens. A case filter that matches nothing stops
-/// it before any GPU work, so this holds on any machine.
+/// #327: `goldens` takes a manifest with golden flags after it, and
+/// `music render` asks clap for its WAV. A case filter that matches nothing
+/// stops the goldens before any GPU work, so this holds on any machine.
 #[test]
-fn render_suite_still_runs_a_goldens_manifest() {
+fn goldens_takes_a_manifest_and_music_render_needs_its_wav() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/stylize.goldens.toml");
-    for command in ["render-suite", "goldens"] {
-        let run = Command::new(FLINT)
-            .arg(command)
-            .arg("--case")
-            .arg("no-case-is-named-this")
-            .arg(&manifest)
-            .output()
-            .expect("run flint");
-        let err = String::from_utf8_lossy(&run.stderr);
-        assert!(!run.status.success(), "{command}: {err}");
-        assert!(err.contains("no cases to run"), "{command}: {err}");
-    }
-    // A music suite still needs its WAV, now from clap, by either name
-    for command in [&["render-suite"][..], &["music", "render"]] {
-        let run = Command::new(FLINT)
-            .args(command)
-            .arg("x.suite.toml")
-            .output()
-            .expect("run flint");
-        let err = String::from_utf8_lossy(&run.stderr);
-        assert!(!run.status.success() && err.contains("--output"), "{err}");
-    }
+    let run = Command::new(FLINT)
+        .arg("goldens")
+        .arg("--case")
+        .arg("no-case-is-named-this")
+        .arg(&manifest)
+        .output()
+        .expect("run flint");
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{err}");
+    assert!(err.contains("no cases to run"), "{err}");
+
+    let run = Command::new(FLINT)
+        .args(["music", "render", "x.suite.toml"])
+        .output()
+        .expect("run flint");
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success() && err.contains("--output"), "{err}");
 }
 
 /// A user style that fails to compile (#417): `flint render` names its
@@ -223,11 +224,14 @@ fn style_flag_rejects_what_it_cannot_do() {
 /// stylize suite's own `ascii-motion-tone` case, its budget as checked in,
 /// run again with `hysteresis = 0`, must fail on its budget: so a budget
 /// loosened past what that regression measures (2.2 reversals a frame
-/// against 0.5) fails this test.
+/// against 0.5) fails this test. It draws 20 frames, not the case's 30:
+/// the mean a frame is the same at any count (2.39 at 20, 2.21 at 60), and
+/// on CI's WARP each frame is about 1.3 s beside the suite's own (#961).
 #[test]
 fn a_sequence_case_fails_when_the_history_stops_holding() {
-    let manifest_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/stylize.goldens.toml");
+    // The grass package's list since #1742: the bench has a `grass_ground`
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/grass/goldens/grass.goldens.toml");
     let manifest: toml::Table =
         toml::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
     let mut case = manifest["case"]
@@ -235,11 +239,12 @@ fn a_sequence_case_fails_when_the_history_stops_holding() {
         .unwrap()
         .iter()
         .find(|c| c["name"].as_str() == Some("ascii-motion-tone"))
-        .expect("the stylize suite's ascii-motion-tone case")
+        .expect("the grass suite's ascii-motion-tone case")
         .as_table()
         .unwrap()
         .clone();
     case.insert("name".into(), "ascii-motion-tone-no-hold".into());
+    case.insert("frames".into(), 20.into());
     let args = case.get_mut("args").unwrap().as_array_mut().unwrap();
     args.extend(["--style".into(), "ascii:hysteresis=0".into()]);
     let mut suite = manifest["suite"].as_table().unwrap().clone();
@@ -340,5 +345,66 @@ fn a_case_cannot_see_a_user_style_an_earlier_case_loaded() {
         );
         assert!(text.contains("drift: none"), "{text}");
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #1745: a list whose package the build lacks runs no case and says so,
+/// case by case in the report, and `--require-packages` fails on it. No
+/// package is named `no-such-package`, so this holds in any build, and it
+/// stops before any GPU work.
+#[test]
+fn a_list_of_a_package_the_build_lacks_is_skipped_saying_why() {
+    let root = run_dir("lacked-package");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("empty.scene.toml"),
+        "[scene]\nname = \"Empty\"\nversion = \"1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lacked.goldens.toml"),
+        "[suite]\nname = \"lacked\"\npackage = \"no-such-package\"\nroot = \".\"\n\n\
+         [[case]]\nname = \"never-drawn\"\nscene = \"empty.scene.toml\"\n",
+    )
+    .unwrap();
+    let goldens = |extra: &[&str]| {
+        let run = Command::new(FLINT)
+            .arg("--json")
+            .arg("goldens")
+            .arg(root.join("lacked.goldens.toml"))
+            .arg("--out-dir")
+            .arg(root.join("out"))
+            .args(extra)
+            .output()
+            .expect("run flint");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        (
+            run.status.success(),
+            String::from_utf8_lossy(&run.stdout).into_owned(),
+            text,
+        )
+    };
+    let (passed, json, text) = goldens(&[]);
+    assert!(passed, "{text}");
+    assert!(
+        text.contains("this build has no `no-such-package` package"),
+        "{text}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(&json).expect(&text);
+    assert_eq!(
+        doc["skipped_packages"],
+        serde_json::json!(["no-such-package"])
+    );
+    let case = &doc["cases"][0];
+    assert_eq!(case["status"], "skip", "{case}");
+    assert_eq!(case["package"], "no-such-package", "{case}");
+
+    let (passed, _, text) = goldens(&["--require-packages"]);
+    assert!(!passed, "{text}");
+    assert!(text.contains("--require-packages"), "{text}");
     let _ = std::fs::remove_dir_all(&root);
 }

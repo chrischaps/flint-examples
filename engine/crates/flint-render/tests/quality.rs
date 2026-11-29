@@ -4,6 +4,8 @@
 //!
 //! These need a GPU adapter. Without one each test prints a note and passes.
 
+#![allow(clippy::disallowed_methods)] // the test's own targets and read-backs, not the renderer's, so uncounted (#1091)
+
 mod shared_gpu;
 
 use flint_ecs::FlintWorld;
@@ -115,13 +117,21 @@ fn spawn(world: &mut FlintWorld, name: &str, mesh: &str) {
 /// A ground and a slab floating over it, so the slab's shadow and edges
 /// are in the frame.
 fn scene(gpu: &Gpu) -> (SceneRenderer, FlintWorld) {
+    // Particles draw through the particles package's render feature
+    // (#1738), as every host's renderer does
     let mut renderer = SceneRenderer::new_headless(
         gpu.device,
         gpu.queue,
         FORMAT,
         SIZE,
         SIZE,
-        RendererConfig::default(),
+        RendererConfig {
+            features: vec![
+                Box::new(flint_particles::render::ParticlesFeature::new()),
+                Box::new(flint_rig::render::RigFeature::new()),
+            ],
+            ..Default::default()
+        },
     );
     let mut world = FlintWorld::new();
     for (name, (vertices, indices)) in [
@@ -157,27 +167,19 @@ impl Gpu {
         extras: &Extras,
     ) -> Vec<u8> {
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        renderer.prepare(
-            self.device,
-            self.queue,
-            world,
-            &flint_render::FrameInputs {
-                shallow_wooze: &extras.shallow,
-                ..Default::default()
-            },
-        );
+        let particles = flint_particles::ParticleFrame::of(&[flint_particles::ParticleDraw {
+            instances: &extras.particles,
+            blend_mode: flint_particles::ParticleBlendMode::Additive,
+            ..Default::default()
+        }]);
+        let mut inputs = flint_render::FrameInputs {
+            shallow_wooze: &extras.shallow,
+            ..Default::default()
+        };
         if !extras.particles.is_empty() {
-            renderer.update_particles(
-                self.device,
-                self.queue,
-                &[flint_render::ParticleDrawData {
-                    instances: &extras.particles,
-                    texture: "",
-                    blend: flint_render::ParticleBlendMode::Additive,
-                    sort_key: 0.0,
-                }],
-            );
+            inputs.features.give(&particles);
         }
+        renderer.prepare(self.device, self.queue, world, &inputs);
         renderer.render_to(
             self.device,
             self.queue,
@@ -489,6 +491,58 @@ fn the_shadow_settings_hold_through_a_resolution_change() {
     assert_eq!(renderer.collect_stats().shadow_draw_calls, 0);
 }
 
+/// The distance levers are quality keys (#1149): `set_quality` moves what
+/// the LOD cull draws, and `set_lod_settings` (a script's `set_lod_scale`)
+/// is read back through `quality()`, so the two are one state.
+#[test]
+fn the_distance_levers_are_quality_keys() {
+    let gpu = gpu_or_skip!();
+    let (mut renderer, mut world) = scene(&gpu);
+    // The slab stops drawing 4 m out; the default camera is about 15 m away
+    let slab = world.get_id("slab").unwrap();
+    let mut lod = toml::Table::new();
+    lod.insert("draw_distance".into(), 4.0.into());
+    world.set_component(slab, "lod", lod.into()).unwrap();
+
+    let plain = gpu.frame(&mut renderer, &world);
+    assert_eq!(
+        renderer.collect_stats().lod_culled_draws,
+        1,
+        "past its draw distance"
+    );
+
+    let far = QualitySettings {
+        draw_distance_scale: 10.0,
+        lod_scale: 0.5,
+        ..*renderer.quality()
+    };
+    let applied = renderer.set_quality(gpu.device, &far);
+    assert_eq!(
+        (applied.lod_scale, applied.draw_distance_scale),
+        (0.5, 10.0)
+    );
+    let s = renderer.lod_settings();
+    assert_eq!((s.lod_scale, s.draw_distance_scale), (0.5, 10.0));
+    let drawn = gpu.frame(&mut renderer, &world);
+    assert_eq!(
+        renderer.collect_stats().lod_culled_draws,
+        0,
+        "40 m reaches it"
+    );
+    assert!(differing(&plain, &drawn, 2) > 50, "the slab is drawn");
+
+    // The script's setter is the same two keys
+    renderer.set_lod_settings(flint_render::LodSettings {
+        lod_scale: 2.0,
+        draw_distance_scale: 1.0,
+    });
+    assert_eq!(renderer.quality().lod_scale, 2.0);
+    assert_eq!(renderer.quality().draw_distance_scale, 1.0);
+    let again = gpu.frame(&mut renderer, &world);
+    assert_eq!(renderer.collect_stats().lod_culled_draws, 1);
+    assert_eq!(differing(&plain, &again, 0), 0, "back to the first frame");
+}
+
 /// A skinned quad of half-width `half` at height `y`, every vertex on the
 /// one joint, so a bone matrix moves it whole.
 fn skinned_square(name: &str, half: f32, y: f32) -> flint_import::ImportResult {
@@ -569,7 +623,7 @@ fn set_material(world: &mut FlintWorld, name: &str, keys: &[(&str, toml::Value)]
 #[derive(Default)]
 struct Extras {
     shallow: Vec<(flint_core::EntityId, flint_render::ShallowWoozeDraw)>,
-    particles: Vec<flint_render::ParticleInstance>,
+    particles: Vec<flint_particles::ParticleInstance>,
 }
 
 fn every_draw_kind(gpu: &Gpu) -> (SceneRenderer, FlintWorld, Extras) {
@@ -605,14 +659,18 @@ fn every_draw_kind(gpu: &Gpu) -> (SceneRenderer, FlintWorld, Extras) {
     }
     let prop = world.get_id("prop").unwrap();
     let figure = world.get_id("woozy_figure").unwrap();
-    renderer.write_entity_bones(
+    // The rig package's render half holds the bones (#1744)
+    let rig = renderer
+        .feature_mut::<flint_rig::render::RigFeature>()
+        .expect("the rig's feature");
+    rig.write_entity_bones(
         gpu.device,
         gpu.queue,
         prop,
         0,
         &[translation(-2.0, 0.0, 0.0)],
     );
-    renderer.write_entity_echo_bones(
+    rig.write_entity_echo_bones(
         gpu.device,
         gpu.queue,
         prop,
@@ -621,15 +679,15 @@ fn every_draw_kind(gpu: &Gpu) -> (SceneRenderer, FlintWorld, Extras) {
         0,
         &[translation(-2.5, 0.3, 0.5)],
     );
-    renderer.set_entity_echo_lighten(prop, true);
-    renderer.write_entity_bones(
+    rig.set_entity_echo_lighten(prop, true);
+    rig.write_entity_bones(
         gpu.device,
         gpu.queue,
         figure,
         0,
         &[translation(2.0, 0.0, 0.0)],
     );
-    renderer.set_entity_part_softness(figure, 0, 0.5);
+    rig.set_entity_part_softness(figure, 0, 0.5);
 
     let woozy = flint_render::ShallowWoozeDraw {
         amplitude: 0.3,
@@ -657,8 +715,8 @@ fn every_draw_kind(gpu: &Gpu) -> (SceneRenderer, FlintWorld, Extras) {
         .set_component(sprite_id, "sprite", sprite.into())
         .unwrap();
 
-    let instances: Vec<flint_render::ParticleInstance> = (0..8)
-        .map(|i| flint_render::ParticleInstance {
+    let instances: Vec<flint_particles::ParticleInstance> = (0..8)
+        .map(|i| flint_particles::ParticleInstance {
             pos_size: [i as f32 * 0.4 - 1.6, 1.5, 2.5, 0.4],
             color: [1.0, 0.5, 0.2, 0.8],
             rotation_frame: [0.0, 0.0, 1.0, 1.0],

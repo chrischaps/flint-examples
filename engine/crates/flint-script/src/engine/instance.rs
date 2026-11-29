@@ -27,11 +27,12 @@ pub struct ScriptInstance {
     /// this script's entity.
     pub(crate) top_level_pending: bool,
     pub source_path: String,
-    /// Which callbacks the engine calls on this script, by [`Callback`]:
-    /// those it defines at the table's argument count ([`scan`]). One
-    /// defined at another count is reported at load and left out, never
-    /// called (#700).
-    pub(crate) defines: [bool; Callback::COUNT],
+    /// Which callbacks the engine calls on this script, by [`Callback`],
+    /// and with how many arguments: those it defines at a count the table
+    /// accepts ([`scan`]), the largest when it defines several. One defined
+    /// at another count is reported at load and left out, never called
+    /// (#700).
+    pub(crate) defines: [Option<u8>; Callback::COUNT],
     /// Whether the script may call `complete_transition()`: it names the
     /// function, or imports a module that might (#362). A scene transition
     /// no loaded script can complete moves on by itself.
@@ -61,7 +62,14 @@ impl ScriptInstance {
     /// Whether the engine calls `callback` on this script: it defines it,
     /// at the argument count the engine calls it with.
     pub fn defines(&self, callback: Callback) -> bool {
-        self.defines[callback as usize]
+        self.defines[callback as usize].is_some()
+    }
+
+    /// How many arguments the engine calls `callback` with on this script:
+    /// the count its definition takes (`on_collision(other)` is 1,
+    /// `on_collision(other, contact)` 2, #1772), `None` when it defines none.
+    pub fn takes(&self, callback: Callback) -> Option<usize> {
+        self.defines[callback as usize].map(usize::from)
     }
 
     /// Who this script is, on `entity`, in what it prints.
@@ -123,7 +131,7 @@ impl ScriptInstance {
             self.profiled = Some(crate::fn_times::profiled(
                 engine,
                 &self.calls,
-                &self.source_path,
+                crate::fn_times::Naming::Script(&self.source_path),
             ));
         }
     }
@@ -193,105 +201,99 @@ pub(crate) fn callable(ast: &AST, reads: &[ImmutableString], scope: &Scope) -> A
 }
 
 /// The names `ast` reads as `global::NAME`, anywhere: its functions, the
-/// closures in them, its top level. Each once, in the order first read.
+/// closures in them, its top level, a method call's arguments (#998). Each
+/// once, in the order first read.
 pub(crate) fn global_reads(ast: &AST) -> Vec<ImmutableString> {
     let mut names: Vec<ImmutableString> = Vec::new();
-    ast.walk(&mut |path: &[ASTNode]| {
-        if let Some(ASTNode::Expr(Expr::Variable(v, ..))) = path.last() {
+    any_node(ast, |node| {
+        if let ASTNode::Expr(Expr::Variable(v, ..)) = node {
             let (_, name, namespace, _) = &**v;
             if namespace.path.len() == 1 && namespace.root() == "global" && !names.contains(name) {
                 names.push(name.clone());
             }
         }
-        true
+        false
     });
     names
 }
 
 /// Whether `ast` may call `complete_transition()` (#362): a call to it, or
-/// the name in a string (`call("complete_transition")`), anywhere in the
-/// script, function bodies and closures included; or an `import`, since a
-/// module is resolved only when the script runs and could make the call.
-///
-/// Written when Rhai's `internals` (its AST walk) was on for `flint script
-/// check` alone; every build has it since #692, so this could become a
-/// walk. It reads the AST's `Debug` form, which names every call,
-/// string and statement, and stops at the first match. Once a load or
-/// reload, never a frame. `engine::tests` holds it to the shapes above, so
-/// a Rhai upgrade that changes the form fails there, not in a game.
+/// the name in a string (`call("complete_transition")`, `Fn(..)`), anywhere
+/// in the script, function bodies and closures included; or an `import`,
+/// since a module is resolved only when the script runs and could make the
+/// call. A walk of the AST ([`any_node`]), stopping at the first match; once
+/// a load or reload, never a frame. `engine::tests` holds it to the shapes
+/// above.
 pub(crate) fn may_complete_transition(ast: &AST) -> bool {
-    use std::fmt::Write;
-    let mut find = Finder::new(&["complete_transition", "Import("]);
-    // An `Err` here is the finder stopping the walk at a match
-    let _ = write!(find, "{ast:?}");
-    find.found
+    const NAME: &str = "complete_transition";
+    any_node(ast, |node| match node {
+        ASTNode::Stmt(Stmt::FnCall(call, _))
+        | ASTNode::Expr(Expr::FnCall(call, _) | Expr::MethodCall(call, _)) => call.name == NAME,
+        ASTNode::Expr(Expr::StringConstant(s, _)) => s.as_str() == NAME,
+        // What the optimizer folded: `Fn("complete_transition")`, a constant
+        // array holding the name
+        ASTNode::Expr(Expr::DynamicConstant(value, _)) => names(value, NAME),
+        ASTNode::Stmt(Stmt::Import(..)) => true,
+        _ => false,
+    })
+}
+
+/// Whether `value`, a constant the optimizer folded, is `name` as a string
+/// or a function pointer, or holds it in an array or a map.
+fn names(value: &rhai::Dynamic, name: &str) -> bool {
+    if let Some(s) = value.read_lock::<ImmutableString>() {
+        return s.as_str() == name;
+    }
+    if let Some(f) = value.read_lock::<rhai::FnPtr>() {
+        return f.fn_name() == name;
+    }
+    if let Some(items) = value.read_lock::<rhai::Array>() {
+        return items.iter().any(|v| names(v, name));
+    }
+    if let Some(map) = value.read_lock::<rhai::Map>() {
+        return map.values().any(|v| names(v, name));
+    }
+    false
 }
 
 /// Whether `ast` spells `name` as a string literal anywhere
 /// (`is_action_pressed("jump")`), function bodies and closures included; a
-/// comment, a variable or a function of that name doesn't. Rhai's walk
-/// skips a method call's arguments (`check.rs` says so too), so those are
-/// walked here by hand. Once a load.
+/// comment, a variable or a function of that name doesn't. Once a load.
 pub(crate) fn names_string(ast: &AST, name: &str) -> bool {
-    fn is_it(nodes: &[ASTNode], name: &str) -> bool {
-        matches!(nodes.last(), Some(ASTNode::Expr(Expr::StringConstant(s, _))) if s.as_str() == name)
+    any_node(
+        ast,
+        |node| matches!(node, ASTNode::Expr(Expr::StringConstant(s, _)) if s.as_str() == name),
+    )
+}
+
+/// Whether `is_it` holds for any node of `ast`: its top level, its
+/// functions' bodies and its closures' (Rhai keeps a closure as a function
+/// of the AST too). Rhai's walk skips a method call's arguments (`check.rs`
+/// says so too), so those are walked here by hand, nested ones included.
+/// Stops at the first.
+pub(crate) fn any_node(ast: &AST, mut is_it: impl FnMut(&ASTNode) -> bool) -> bool {
+    fn hit(node: &ASTNode, is_it: &mut dyn FnMut(&ASTNode) -> bool) -> bool {
+        if is_it(node) {
+            return true;
+        }
+        let ASTNode::Expr(Expr::MethodCall(call, _)) = node else {
+            return false;
+        };
+        call.args.iter().any(|arg| {
+            let mut found = false;
+            arg.walk(&mut Vec::new(), &mut |inner: &[ASTNode]| {
+                found = inner.last().is_some_and(|n| hit(n, is_it));
+                !found
+            });
+            found
+        })
     }
     let mut found = false;
     ast.walk(&mut |nodes: &[ASTNode]| {
-        found = is_it(nodes, name);
-        if let Some(ASTNode::Expr(Expr::MethodCall(call, _))) = nodes.last() {
-            for arg in call.args.iter() {
-                arg.walk(&mut Vec::new(), &mut |inner: &[ASTNode]| {
-                    found |= is_it(inner, name);
-                    !found
-                });
-            }
-        }
+        found = nodes.last().is_some_and(|n| hit(n, &mut is_it));
         !found
     });
     found
-}
-
-/// A `fmt::Write` that looks for any of its needles across the pieces it
-/// is handed, and refuses the rest once one is found.
-pub(crate) struct Finder<'a> {
-    needles: &'a [&'a str],
-    /// The end of what came before, long enough to hold a needle split
-    /// across two pieces.
-    tail: String,
-    pub(crate) found: bool,
-}
-
-impl<'a> Finder<'a> {
-    pub(crate) fn new(needles: &'a [&'a str]) -> Self {
-        Self {
-            needles,
-            tail: String::new(),
-            found: false,
-        }
-    }
-}
-
-impl std::fmt::Write for Finder<'_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        if self.found {
-            return Err(std::fmt::Error);
-        }
-        self.tail.push_str(s);
-        if self.needles.iter().any(|n| self.tail.contains(n)) {
-            self.found = true;
-            return Err(std::fmt::Error);
-        }
-        let keep = self.needles.iter().map(|n| n.len()).max().unwrap_or(1) - 1;
-        if self.tail.len() > keep {
-            let mut cut = self.tail.len() - keep;
-            while !self.tail.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            self.tail.drain(..cut);
-        }
-        Ok(())
-    }
 }
 
 /// What is wrong with a script's `fn`s as callbacks (#700), found the one
@@ -311,7 +313,8 @@ pub(crate) enum CallbackProblem<'a> {
 }
 
 impl CallbackProblem<'_> {
-    /// The `fn` it is about.
+    /// The `fn` it is about: `flint script check`'s, to place it.
+    #[cfg(feature = "check")]
     pub(crate) fn name(&self) -> &str {
         match self {
             CallbackProblem::Arity { name, .. } | CallbackProblem::Unknown { name, .. } => name,
@@ -324,7 +327,7 @@ impl CallbackProblem<'_> {
             CallbackProblem::Arity { name, params, spec } => format!(
                 "`fn {name}` has {params} parameter{}; the engine calls it with {}, so it never runs",
                 if *params == 1 { "" } else { "s" },
-                spec.arity()
+                spec.arities()
             ),
             CallbackProblem::Unknown { name, .. } => {
                 format!("`fn {name}` is not a callback, and nothing in this script calls it")
@@ -367,7 +370,7 @@ pub(crate) fn callback_problems<'a>(
             // the name at the right count is the one called
             let called = ast
                 .iter_functions()
-                .any(|g| g.name == f.name && g.params.len() == spec.arity());
+                .any(|g| g.name == f.name && spec.accepts(g.params.len()));
             if !called {
                 out.push(CallbackProblem::Arity {
                     name: f.name,
@@ -392,12 +395,14 @@ pub(crate) fn callback_problems<'a>(
 
 /// Which callbacks `ast` defines at the engine's argument count, warning
 /// (once a load or reload) for each [`CallbackProblem`].
-fn scan(ast: &AST, source_path: &str) -> [bool; Callback::COUNT] {
-    let mut defines = [false; Callback::COUNT];
+fn scan(ast: &AST, source_path: &str) -> [Option<u8>; Callback::COUNT] {
+    let mut defines = [None; Callback::COUNT];
     for f in ast.iter_functions() {
         if let Some(callback) = Callback::named(f.name) {
-            if f.params.len() == callback.spec().arity() {
-                defines[callback as usize] = true;
+            let n = f.params.len();
+            if callback.spec().accepts(n) {
+                let takes = &mut defines[callback as usize];
+                *takes = Some(takes.map_or(n as u8, |m: u8| m.max(n as u8)));
             }
         }
     }
