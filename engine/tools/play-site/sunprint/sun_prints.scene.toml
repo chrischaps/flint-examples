@@ -13,7 +13,7 @@
 #   flint render tools/play-site/sunprint/sun_prints.scene.toml --output print.png
 #   flint render tools/play-site/sunprint/sun_prints.scene.toml --style cyanotype:strength=0
 #   cargo run --bin flint -- play tools/play-site/sunprint/sun_prints.scene.toml
-#   flint export web tools/play-site/sunprint     # the site's build: tools/play-site/games.toml
+#   flint export web tools/play-site/sunprint     # what play.yml's web trial runs, and play.chaps.dev's build
 
 [scene]
 name = "Sun Prints"
@@ -90,7 +90,6 @@ position = [0.0, 1.0, -9.0]
 [entities.walker.character_controller]
 move_speed = 2.6
 jump_force = 4.5
-camera_mode = "first_person"
 
 # --- The palms: an avenue toward the sun, then a grove around a clearing ---
 

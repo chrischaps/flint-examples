@@ -7,7 +7,13 @@
 //!
 //! Scripts can read/write ECS data, respond to collisions/triggers/input,
 //! control animation and audio, and hot-reload while the game is running.
-#![cfg_attr(test, allow(clippy::disallowed_methods))] // unit tests read their files off the disk and assert on TOML as written; the lib build still holds the rules (#761)
+// Unit tests read their files off the disk and assert on TOML as written;
+// the lib build still holds the rules (#761)
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+// Everything the crate says goes through `tracing`, so `RUST_LOG` can
+// quiet it and stdout stays the caller's (`flint render --report json`,
+// #703, #1010); unit tests may still print their measurements
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod api;
 #[cfg(feature = "check")]
@@ -26,10 +32,10 @@ pub mod projector;
 pub mod random;
 #[cfg(not(target_arch = "wasm32"))]
 mod reload_worker;
+pub mod rig;
 pub mod style_reader;
 pub mod sync;
 pub mod testing;
-pub mod tween;
 pub mod ui;
 
 pub use context::MusicClock;
@@ -41,7 +47,7 @@ pub use context::{SoundPlay, SoundRef};
 pub use engine::output::FnTime;
 use engine::ScriptEngine;
 pub use errors::{ScriptError, ScriptErrors};
-use flint_core::Result;
+use flint_core::{EntityId, Result};
 use flint_ecs::FlintWorld;
 use flint_runtime::{GameEvent, InputState, RuntimeSystem};
 pub use host::ScriptHost;
@@ -49,7 +55,6 @@ pub use module::{ModuleCommand, ScriptModule};
 pub use projector::{GroundField, Projector, ScreenPoint, View};
 pub use style_reader::{EntityStyle, StyleReader};
 use sync::ScriptSync;
-pub use tween::{FieldTweens, TWEEN_DONE};
 
 /// Top-level scripting system integrating engine, sync, and the game loop
 pub struct ScriptSystem {
@@ -108,6 +113,12 @@ impl ScriptSystem {
     /// end.
     pub fn errors(&self) -> &ScriptErrors {
         self.engine.errors()
+    }
+
+    /// Count an error a host found about a script outside any callback (a
+    /// playtest's `--test-script` that has no entity to go on, #1192).
+    pub fn record_error(&mut self, failure: errors::Failure) {
+        self.engine.record_error(failure);
     }
 
     /// What the scripts' `test_*` calls said so far (#714): assertions by
@@ -252,6 +263,7 @@ impl ScriptSystem {
             actions_just_pressed: snapshot_actions(input, false),
             actions_just_released: snapshot_actions_released(input),
             action_values: snapshot_action_values(input),
+            action_vec2s: snapshot_action_vec2s(input),
             any_just_pressed: input.any_just_pressed(),
             last_device: input.last_device().as_str().to_string(),
             gamepad_connected: input.gamepad_connected(),
@@ -276,6 +288,7 @@ impl ScriptSystem {
             touch_just_ended,
             touch_taps,
             touch_swipes,
+            text_edits: input.text_edits().to_vec(),
         };
 
         self.engine
@@ -283,15 +296,17 @@ impl ScriptSystem {
         self.pending_events = events.to_vec();
     }
 
-    /// Create an RAII guard that sets state_machine, persistent_store, and physics
-    /// pointers for the duration of a scope. All three are cleared on Drop.
+    /// Create an RAII guard that sets the state machine, the persistent
+    /// store and the run's resources (a package's module reads its state
+    /// there, physics' rays among them, #1617) for the duration of a scope.
+    /// All three are cleared on Drop.
     pub fn state_scope(
         &mut self,
         sm: &mut flint_runtime::GameStateMachine,
         store: &mut flint_runtime::PersistentStore,
-        physics: &flint_physics::PhysicsSystem,
+        resources: &flint_core::resources::Resources,
     ) -> StateScope {
-        StateScope::new(&self.engine.ctx, sm, store, physics)
+        StateScope::new(&self.engine.ctx, sm, store, resources)
     }
 
     /// Set transition state for script access
@@ -316,6 +331,13 @@ impl ScriptSystem {
     }
 
     /// Set camera position and direction for weapon aiming
+    /// Who the game is played as (`PlayerView::player`, ADR 0138, #1614):
+    /// what `on_interact` and `find_nearest_interactable` measure from.
+    /// `None`: no player, and neither finds anything.
+    pub fn set_player(&mut self, player: Option<flint_core::EntityId>) {
+        crate::lock_or_recover(&self.engine.ctx).player = player;
+    }
+
     pub fn set_camera(&mut self, position: [f32; 3], direction: [f32; 3]) {
         let mut c = crate::lock_or_recover(&self.engine.ctx);
         c.camera_position = position;
@@ -359,6 +381,14 @@ impl ScriptSystem {
     /// `SetLodScales` with [`set_lod_state`](Self::set_lod_state).
     pub fn drain_commands(&mut self) -> Vec<ScriptCommand> {
         self.engine.drain_commands()
+    }
+
+    /// The module commands marked [`ModuleCommand::before_steps`] since the
+    /// last drain (#1648), in the order they were asked, for the host to
+    /// hand over before the frame's fixed steps; every other command waits
+    /// for [`drain_commands`](Self::drain_commands).
+    pub fn drain_before_steps(&mut self) -> Vec<ScriptCommand> {
+        self.engine.drain_before_steps()
     }
 
     /// The quality settings in force, for `get_quality()`.
@@ -486,6 +516,25 @@ impl ScriptSystem {
         c.audio_output_latency = output_latency;
     }
 
+    /// The handles (`play_sound*`'s, the audio engine's keys) of the sounds
+    /// playing now, for `is_sound_playing` (#1000). The host sets it every
+    /// frame before scripts run, beside [`set_audio_clock`](Self::set_audio_clock).
+    pub fn set_sounds_playing(&mut self, handles: impl IntoIterator<Item = u64>) {
+        let mut c = crate::lock_or_recover(&self.engine.ctx);
+        c.sounds_playing.clear();
+        c.sounds_playing.extend(handles);
+    }
+
+    /// The player's own bus volumes, by name, for `user_bus_volume`
+    /// (#1217): the host's at start and after each change. A bus missing
+    /// from it reads as 1.
+    pub fn set_user_bus_volumes<'a>(&mut self, volumes: impl IntoIterator<Item = (&'a str, f64)>) {
+        let mut c = crate::lock_or_recover(&self.engine.ctx);
+        c.user_bus_volumes.clear();
+        c.user_bus_volumes
+            .extend(volumes.into_iter().map(|(name, v)| (name.to_string(), v)));
+    }
+
     /// Load the script a `script.source` names for a specific entity (for
     /// chunk loading), searched for from `from_dir`, the chunk's own
     /// directory, by the project's one rule (`AssetKind::Scripts`), and
@@ -532,6 +581,48 @@ impl ScriptSystem {
                 let entity = format!("entity {}", entity_id.raw());
                 self.engine
                     .record_error(errors::Failure::compile(&file, &entity, &e));
+            }
+        }
+    }
+
+    /// Attach the script at `script_path` (as given, not searched for) to
+    /// `entity_id`, named `entity_name` in its errors and test records: a
+    /// host's own script beside the scene's, such as `flint playtest
+    /// --test-script`'s (#1192). The entity is marked found either way, so
+    /// a `script` component it carries is never searched for by name; a
+    /// file that doesn't read or compile is the script's `load` or
+    /// `compile` error. Its top level and `on_init` run with the scene's
+    /// at the next `initialize`. Not followed by hot reload.
+    pub fn attach_script_file(
+        &mut self,
+        entity_id: flint_core::EntityId,
+        entity_name: &str,
+        script_path: &std::path::Path,
+    ) {
+        self.sync.discovered.insert(entity_id);
+        let file = errors::shown_file(script_path);
+        if !flint_core::vfs::exists(script_path) {
+            self.engine.record_error(errors::Failure::load(
+                &file,
+                entity_name,
+                &format!("no script file at {file}"),
+            ));
+            return;
+        }
+        match self.engine.compile_file(script_path) {
+            Ok(ast) => {
+                tracing::debug!(target: "load", kind = "script", "[script] Loaded: {entity_name} → {file}");
+                self.engine.add_named_script(
+                    entity_id,
+                    ast,
+                    file.clone(),
+                    entity_name,
+                    Some(&file),
+                );
+            }
+            Err(e) => {
+                self.engine
+                    .record_error(errors::Failure::compile(&file, entity_name, &e));
             }
         }
     }
@@ -589,31 +680,27 @@ impl ScriptSystem {
         f(&mut c.ui_system)
     }
 
-    /// Generate draw commands from the data-driven UI system (unclipped)
+    /// Generate draw commands from the data-driven UI system, each clipped
+    /// to the scrolling lists it is inside (#1229)
     pub fn generate_ui_draw_commands(&mut self, screen_w: f32, screen_h: f32) -> Vec<DrawItem> {
         flint_core::scope!("script::ui_layout");
         let mut c = crate::lock_or_recover(&self.engine.ctx);
-        c.ui_system
-            .generate_draw_commands(screen_w, screen_h)
-            .into_iter()
-            .map(DrawItem::unclipped)
-            .collect()
+        c.ui_system.generate_draw_commands(screen_w, screen_h)
     }
 
-    /// Call on_animation_end(clip_name) for entities whose sprite animation finished
-    pub fn call_sprite_anim_ends(
-        &mut self,
-        world: &mut FlintWorld,
-        events: &[flint_animation::sprite_sync::SpriteAnimEndEvent],
-    ) {
-        self.engine.call_sprite_anim_ends(world, events);
+    /// Call `on_animation_end(clip)` on each entity's script, for each
+    /// `(entity, clip)` one-shot that ended (the animation package's, of
+    /// any kind of clip; ADR 0139 section 8)
+    pub fn call_animation_ends(&mut self, world: &mut FlintWorld, ends: &[(EntityId, String)]) {
+        self.engine.call_animation_ends(world, ends);
     }
 
-    /// Call on_sequence_cue(sequence, cue) for cues animation sequences passed
+    /// Call `on_sequence_cue(sequence, cue)` on each entity's script, for
+    /// each `(entity, sequence, cue)` an animation sequence passed
     pub fn call_sequence_cues(
         &mut self,
         world: &mut FlintWorld,
-        cues: &[flint_animation::SequenceCueEvent],
+        cues: &[(EntityId, String, String)],
     ) {
         self.engine.call_sequence_cues(world, cues);
     }
@@ -670,6 +757,20 @@ impl ScriptSystem {
         self.engine.rhai_engine_mut()
     }
 
+    /// `f` with the engine and `world` lent to its calls, as a callback
+    /// batch lends it: what a package's tests evaluate its module's
+    /// functions under (physics' rays, #1617). Pair it with
+    /// [`state_scope`](Self::state_scope) for the run's resources.
+    #[doc(hidden)]
+    pub fn with_world<R>(
+        &mut self,
+        world: &mut FlintWorld,
+        f: impl FnOnce(&rhai::Engine) -> R,
+    ) -> R {
+        let _world = context::WorldScope::new(&self.engine.ctx, world);
+        f(self.engine.rhai_engine())
+    }
+
     /// Declare functions through the builder (ADR 0116): registered like
     /// [`Self::rhai_engine_mut`]'s, and listed with a doc and named
     /// parameters by [`Self::api_listing`] and `flint script api`.
@@ -711,12 +812,6 @@ impl ScriptSystem {
             callbacks: api::registry::CALLBACKS.to_vec(),
             gates: registry.gates().to_vec(),
         }
-    }
-
-    /// Set the terrain height sampling callback for scripts
-    pub fn set_terrain_height_fn(&mut self, f: Option<Box<dyn Fn(f32, f32) -> f32 + Send + Sync>>) {
-        let mut c = crate::lock_or_recover(&self.engine.ctx);
-        c.terrain_height_fn = f;
     }
 
     /// Install (or clear) the host's real text measurer used by
@@ -844,6 +939,20 @@ fn snapshot_action_values(input: &InputState) -> std::collections::HashMap<Strin
         }
     }
     map
+}
+
+/// The `axis2d` actions pushed this frame (#1820).
+fn snapshot_action_vec2s(input: &InputState) -> std::collections::HashMap<String, (f64, f64)> {
+    input
+        .config()
+        .actions
+        .iter()
+        .filter(|(_, cfg)| cfg.kind == flint_runtime::ActionKind::Axis2d)
+        .filter_map(|(name, _)| {
+            let (x, y) = input.action_vec2(name);
+            (x != 0.0 || y != 0.0).then(|| (name.clone(), (x as f64, y as f64)))
+        })
+        .collect()
 }
 
 #[cfg(test)]

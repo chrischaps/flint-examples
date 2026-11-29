@@ -25,11 +25,11 @@ CLAUDE.md asks.
 | Tool | What it's for | Wraps | Needs |
 |---|---|---|---|
 | **Architecture** | | | |
-| `arch-analyzer/` | Rust (workspace member, not default). Reads every Cargo.toml and crate source: writes `arch-viewer/arch-data.json`, and with `--book` the crate table in `docs/book/src/architecture/crate-graph.md`, which CI's *crate table* job checks with `--check-book` | `cargo run -p flint-arch-analyzer -- [--book \| --check-book \| out.json]` | cargo |
+| `arch-analyzer/` | Rust (workspace member, not default). Reads every Cargo.toml and crate source: writes `arch-viewer/arch-data.json`, and with `--book` the crate table in the book's clone, `docs/book/src/architecture/crate-graph.md`, which CI's *crate table* job checks with `--check-book` | `cargo run -p flint-arch-analyzer -- [--book \| --check-book \| out.json]` | cargo |
 | `arch-viewer/` | A browser graph of `arch-data.json`: crates by tier, their modules and public items. Run the analyzer, then serve this folder (`python -m http.server -d tools/arch-viewer`) | | a browser |
 | **Pictures for the book and the demos** | | | |
 | `living-strip/living_strip.py` | The book's strip and slit-scan pictures of a wooze look (#219) | `flint-player --frame-step` | numpy, Pillow, flint-player |
-| `darkroom_images.py` | The darkroom style's LUT strips and papers in `demo/styles/` (#413); deterministic | | numpy, Pillow |
+| `darkroom_images.py` | The darkroom style's LUT strips and papers in `flint-examples/styles/` (#413); deterministic | | numpy, Pillow |
 | `style-images/make_images.py` | The demo paper and stroke images (#390); deterministic | | numpy, Pillow |
 | `ascii_flips.py` | Counts ASCII glyph flips and A-B-A reversals (shimmer) across captured frames (#277) | reads `flint-player` captures | numpy, Pillow |
 | **Assets** | | | |
@@ -38,14 +38,12 @@ CLAUDE.md asks.
 | **Test fixtures** | | | |
 | `make_sphere_glb.py` | `demo/models/Sphere.glb`, a UV sphere for the ASCII edge tests (#267) | | standard library |
 | `test-models/double_sided_card.py` | `tests/fixtures/models/DoubleSidedCard.glb`, the glTF `doubleSided` fixture (#623) | | standard library |
+| `test-models/unindexed.py` | `tests/fixtures/models/Unindexed.glb`, a primitive with no `indices` and one of two vertices, no triangle (#1342) | | standard library |
 | `test-models/double_sided_palm.py` | `demo/models/palm_{two,one}_sided.glb` for `demo/double_sided.scene.toml` (#623) | | standard library |
-| **The showcase film** (`showcase/CLAUDE.md`) | | | |
-| `showcase/build_scenes.py` | Writes `demo/film/*.scene.toml` from the set and each beat; `--check` for staleness | | standard library |
-| `showcase/music.py` (`score.py`, `synth.py`) | The film's score: synthesizes stems, then mixes them | `flint music render` | numpy, scipy (matplotlib for the plot), flint |
-| `showcase/cut.py` | Cuts the takes into the master, web and reel files; `--capture` shoots a cut's takes with `flint capture` | `flint capture` | numpy, Pillow, ffmpeg |
-| `showcase/check_cut.py` | Checks the encoded files frame by frame, and their sound | | numpy, ffmpeg |
+| **The showcase film** | | | |
+| `flint-examples/film/` | Not here: the film's scenes, shot list, score (`music.py`, `score.py`, `synth.py`) and editor (`cut.py`, `check_cut.py`) are flint-examples' (#984, #1195; its `CLAUDE.md`) | `flint capture`, `flint music render` | numpy, scipy, Pillow, ffmpeg |
 | **The web player** | | | |
-| `play-site/build.py` | Assembles play.chaps.dev from `play-site/games.toml` (#103) | `flint export web` | flint, a trunk build of the player |
+| `play-site/sunprint/` | Sun Prints, the user-style game play.chaps.dev packs from Flint's own tree and the "Web trial" workflow exports at every commit (#430). The site itself is [chrischaps/play.chaps.dev](https://github.com/chrischaps/play.chaps.dev) (#1813) | `flint export web` | flint, a trunk build of the player |
 | `web-touch/ipad.mjs` | Plays a game on an emulated iPad over CDP and reports FROZEN or LIVE (docs/design/web.md) | | Node 22+, Chrome |
 | `web-perf/run.mjs` | The web player's `?perf=1` readout in desktop Chrome, page by page: a JSON and a screenshot per page and a table over them (#381); see its README | `flint export web` (or any site) | Node 22+, Chrome |
 | `phone-perf/` | The web player's frame times on the Pixel 8 Pro (#378); see its README | `flint bundle`, trunk | Node 22+, adb, Chrome on the phone |

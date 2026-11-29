@@ -1649,11 +1649,18 @@ version = "0.1.0"
 dependencies = [
  "flint-core",
  "flint-ecs",
- "flint-import",
+ "flint-package",
+ "flint-render",
  "flint-runtime",
+ "flint-scene",
+ "flint-schema",
+ "flint-script",
  "log",
+ "rhai",
  "serde",
  "toml",
+ "tracing",
+ "wgpu",
 ]
 
 [[package]]
@@ -1685,12 +1692,19 @@ dependencies = [
 name = "flint-asset-gen"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "clap",
  "dirs",
  "flint-ai-core",
  "flint-asset",
  "flint-core",
  "flint-import",
+ "flint-package",
  "flint-procgen",
+ "flint-procgen-ai",
+ "flint-procgen-cli",
+ "flint-render",
+ "flint-scene",
  "image",
  "serde",
  "serde_json",
@@ -1705,14 +1719,18 @@ dependencies = [
 name = "flint-audio"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "cpal",
  "flint-audio-worklet",
  "flint-core",
  "flint-ecs",
+ "flint-package",
  "flint-runtime",
+ "flint-script",
  "glam",
  "js-sys",
  "kira",
+ "rhai",
  "send_wrapper",
  "symphonia",
  "toml",
@@ -1738,49 +1756,46 @@ dependencies = [
  "boon",
  "bytemuck",
  "clap",
- "color_quant",
  "egui",
  "egui-snarl",
  "egui-wgpu",
  "egui-winit",
  "exr",
- "flint-ai-core",
- "flint-animation",
  "flint-asset",
  "flint-asset-gen",
+ "flint-audio",
  "flint-constraint",
  "flint-core",
- "flint-debug-ui",
  "flint-ecs",
  "flint-geometry",
  "flint-import",
- "flint-input-capture",
+ "flint-living",
  "flint-music",
+ "flint-package",
  "flint-particles",
- "flint-physics",
  "flint-player",
  "flint-procgen",
  "flint-procgen-ai",
+ "flint-procgen-cli",
  "flint-query",
  "flint-render",
- "flint-rhythm",
+ "flint-rhythm-game",
+ "flint-rig",
  "flint-runtime",
  "flint-scene",
  "flint-schema",
  "flint-script",
  "flint-terrain",
  "flint-viewer",
- "flint-wooze",
- "gif",
+ "flint-widgets",
  "glam",
  "hound",
  "image",
- "miniz_oxide",
+ "libc",
  "naga",
  "notify",
  "notify-debouncer-mini",
  "pollster",
- "rfd",
  "serde",
  "serde_json",
  "toml",
@@ -1788,6 +1803,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
 ]
 
@@ -1809,6 +1825,7 @@ name = "flint-core"
 version = "0.1.0"
 dependencies = [
  "profiling",
+ "semver",
  "serde",
  "sha2",
  "thiserror 2.0.18",
@@ -1825,13 +1842,12 @@ dependencies = [
  "flint-core",
  "flint-ecs",
  "flint-geometry",
- "flint-particles",
- "flint-procgen",
+ "flint-package",
  "flint-render",
  "flint-scene",
  "flint-schema",
- "flint-terrain",
- "flint-wooze",
+ "flint-script",
+ "flint-widgets",
  "toml",
  "tracing",
  "wgpu",
@@ -1850,12 +1866,66 @@ dependencies = [
 ]
 
 [[package]]
-name = "flint-geometry"
+name = "flint-first-person"
 version = "0.1.0"
 dependencies = [
  "flint-core",
+ "flint-ecs",
+ "flint-package",
+ "flint-physics",
+ "flint-runtime",
+ "flint-terrain",
+ "toml",
+]
+
+[[package]]
+name = "flint-flipbook"
+version = "0.1.0"
+dependencies = [
+ "flint-animation",
+ "flint-core",
+ "flint-ecs",
+ "flint-package",
+ "flint-runtime",
+ "flint-script",
  "serde",
  "toml",
+ "tracing",
+]
+
+[[package]]
+name = "flint-geometry"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "flint-core",
+ "flint-ecs",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "flint-grass"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "flint-core",
+ "flint-ecs",
+ "flint-geometry",
+ "flint-package",
+ "flint-render",
+ "flint-scene",
+ "flint-terrain",
+ "flint-widgets",
+ "flint-wooze",
+ "image",
+ "naga",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "wgpu",
 ]
 
 [[package]]
@@ -1887,12 +1957,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-living"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "egui",
+ "flint-core",
+ "flint-debug-ui",
+ "flint-ecs",
+ "flint-import",
+ "flint-package",
+ "flint-procgen",
+ "flint-procgen-cli",
+ "flint-render",
+ "flint-rig",
+ "flint-runtime",
+ "flint-scene",
+ "flint-schema",
+ "flint-script",
+ "flint-viewer",
+ "flint-wooze",
+ "image",
+ "pollster",
+ "rhai",
+ "serde_json",
+ "toml",
+ "tracing",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
 name = "flint-music"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "clap",
+ "flint-audio",
+ "flint-audio-worklet",
  "flint-core",
+ "flint-ecs",
+ "flint-package",
+ "flint-script",
  "hound",
  "kira",
+ "rhai",
+ "serde_json",
  "symphonia",
  "toml",
  "toml_edit 0.22.27",
@@ -1901,16 +2012,103 @@ dependencies = [
 ]
 
 [[package]]
-name = "flint-particles"
+name = "flint-ocean"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "flint-core",
  "flint-ecs",
+ "flint-geometry",
+ "flint-package",
+ "flint-physics",
+ "flint-render",
  "flint-runtime",
- "serde",
+ "flint-scene",
+ "flint-schema",
+ "flint-script",
+ "naga",
+ "rhai",
+ "serde_json",
  "toml",
  "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "flint-package"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "color_quant",
+ "egui",
+ "flint-core",
+ "flint-ecs",
+ "flint-geometry",
+ "flint-render",
+ "flint-runtime",
+ "flint-scene",
+ "flint-schema",
+ "flint-script",
+ "gif",
+ "image",
+ "miniz_oxide",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
+name = "flint-panels"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "flint-core",
+ "flint-ecs",
+ "flint-import",
+ "flint-package",
+ "flint-render",
+ "flint-schema",
+ "flint-script",
+ "image",
+ "pollster",
+ "rhai",
+ "toml",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "flint-particles"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "clap",
+ "egui",
+ "flint-core",
+ "flint-ecs",
+ "flint-package",
+ "flint-render",
+ "flint-runtime",
+ "flint-scene",
+ "flint-schema",
+ "flint-script",
+ "flint-viewer",
+ "flint-widgets",
+ "image",
+ "naga",
+ "rhai",
+ "serde",
+ "serde_json",
+ "toml",
+ "toml_edit 0.22.27",
+ "tracing",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]
@@ -1920,13 +2118,21 @@ dependencies = [
  "crossbeam",
  "flint-core",
  "flint-ecs",
+ "flint-geometry",
+ "flint-import",
+ "flint-package",
+ "flint-render",
  "flint-runtime",
  "flint-scene",
  "flint-schema",
+ "flint-script",
+ "flint-terrain",
  "rapier3d",
+ "rhai",
  "thiserror 2.0.18",
  "toml",
  "tracing",
+ "web-time",
 ]
 
 [[package]]
@@ -1952,24 +2158,34 @@ dependencies = [
  "flint-core",
  "flint-debug-ui",
  "flint-ecs",
+ "flint-first-person",
+ "flint-flipbook",
  "flint-geometry",
+ "flint-grass",
  "flint-import",
- "flint-input-capture",
+ "flint-living",
  "flint-music",
+ "flint-ocean",
+ "flint-package",
+ "flint-panels",
  "flint-particles",
  "flint-physics",
  "flint-pixels",
  "flint-procgen",
  "flint-query",
  "flint-render",
- "flint-rhythm",
+ "flint-rhythm-game",
+ "flint-rig",
  "flint-runtime",
  "flint-scene",
  "flint-schema",
  "flint-script",
+ "flint-sprite",
  "flint-terrain",
+ "flint-vehicle",
  "flint-wooze",
  "getrandom 0.3.4",
+ "hound",
  "image",
  "js-sys",
  "kira",
@@ -1979,7 +2195,9 @@ dependencies = [
  "rhai",
  "serde",
  "serde_json",
+ "skrifa",
  "toml",
+ "tracelogging",
  "tracing",
  "tracing-subscriber",
  "tracing-wasm",
@@ -1997,11 +2215,17 @@ name = "flint-procgen"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "flint-asset",
  "flint-core",
+ "flint-ecs",
  "flint-geometry",
  "flint-import",
+ "flint-package",
+ "flint-render",
+ "flint-rig",
  "flint-scene",
  "flint-schema",
+ "flint-terrain",
  "flint-wooze",
  "gltf",
  "image",
@@ -2013,6 +2237,7 @@ dependencies = [
  "toml",
  "tracing",
  "web-time",
+ "wgpu",
 ]
 
 [[package]]
@@ -2020,12 +2245,39 @@ name = "flint-procgen-ai"
 version = "0.1.0"
 dependencies = [
  "flint-ai-core",
+ "flint-import",
  "flint-procgen",
  "image",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "toml",
+]
+
+[[package]]
+name = "flint-procgen-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "egui",
+ "egui-snarl",
+ "flint-asset",
+ "flint-core",
+ "flint-ecs",
+ "flint-import",
+ "flint-package",
+ "flint-procgen",
+ "flint-render",
+ "flint-runtime",
+ "flint-viewer",
+ "image",
+ "serde",
+ "serde_json",
+ "toml",
+ "toml_edit 0.22.27",
+ "tracing",
+ "winit",
 ]
 
 [[package]]
@@ -2048,19 +2300,22 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
+ "dirs",
  "epaint_default_fonts",
  "exr",
  "flint-asset",
  "flint-core",
  "flint-ecs",
  "flint-geometry",
+ "flint-grass",
  "flint-import",
  "flint-particles",
  "flint-pixels",
+ "flint-rig",
  "flint-scene",
  "flint-schema",
+ "flint-sprite",
  "flint-terrain",
- "flint-wooze",
  "image",
  "libloading",
  "mach-dxcompiler-rs",
@@ -2090,9 +2345,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-rhythm-game"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "clap",
+ "flint-audio",
+ "flint-core",
+ "flint-debug-ui",
+ "flint-ecs",
+ "flint-input-capture",
+ "flint-music",
+ "flint-package",
+ "flint-render",
+ "flint-rhythm",
+ "flint-runtime",
+ "flint-scene",
+ "flint-script",
+ "naga",
+ "pollster",
+ "serde_json",
+ "toml",
+ "tracing",
+ "web-time",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "flint-rig"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "clap",
+ "egui",
+ "flint-animation",
+ "flint-core",
+ "flint-ecs",
+ "flint-import",
+ "flint-package",
+ "flint-render",
+ "flint-runtime",
+ "flint-scene",
+ "flint-schema",
+ "flint-script",
+ "flint-viewer",
+ "image",
+ "log",
+ "naga",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "flint-runtime"
 version = "0.1.0"
 dependencies = [
+ "egui",
  "flint-core",
  "flint-ecs",
  "gilrs",
@@ -2135,16 +2450,13 @@ dependencies = [
 name = "flint-script"
 version = "0.1.0"
 dependencies = [
- "flint-animation",
  "flint-core",
  "flint-ecs",
  "flint-geometry",
- "flint-physics",
  "flint-procgen",
  "flint-runtime",
  "flint-scene",
  "flint-schema",
- "flint-terrain",
  "rhai",
  "serde_json",
  "toml",
@@ -2155,17 +2467,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-sprite"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "flint-core",
+ "flint-ecs",
+ "flint-package",
+ "flint-render",
+ "flint-script",
+ "image",
+ "naga",
+ "pollster",
+ "serde_json",
+ "toml",
+ "wgpu",
+]
+
+[[package]]
 name = "flint-terrain"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "clap",
+ "egui",
+ "flint-core",
+ "flint-ecs",
+ "flint-geometry",
+ "flint-package",
+ "flint-render",
+ "flint-script",
+ "flint-viewer",
+ "image",
+ "naga",
+ "noise",
+ "rand 0.9.2",
+ "rand_chacha",
+ "rhai",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "web-time",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "flint-vehicle"
 version = "0.1.0"
 dependencies = [
  "flint-core",
  "flint-ecs",
- "image",
- "noise",
- "rand 0.9.2",
- "rand_chacha",
- "serde",
+ "flint-package",
+ "flint-physics",
+ "flint-runtime",
+ "flint-script",
+ "rhai",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -2178,20 +2539,21 @@ dependencies = [
  "egui-winit",
  "flint-constraint",
  "flint-core",
- "flint-debug-ui",
  "flint-ecs",
  "flint-geometry",
  "flint-import",
- "flint-particles",
- "flint-procgen",
+ "flint-package",
  "flint-render",
+ "flint-runtime",
  "flint-scene",
  "flint-schema",
- "flint-wooze",
+ "flint-terrain",
+ "flint-widgets",
  "image",
  "notify",
  "notify-debouncer-mini",
  "pollster",
+ "rfd",
  "serde_json",
  "toml",
  "tracing",
@@ -2200,11 +2562,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-widgets"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "flint-core",
+ "flint-package",
+ "flint-render",
+ "flint-scene",
+ "flint-schema",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "flint-wooze"
 version = "0.1.0"
 dependencies = [
  "flint-core",
+ "flint-ecs",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -3255,6 +3633,8 @@ version = "0.1.947+flint.dxc-static-v1.9.2609-1"
 dependencies = [
  "cc",
  "sha2",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -5673,6 +6053,21 @@ name = "toml_write"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
+
+[[package]]
+name = "tracelogging"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0015caf14cad7613b7bbbb9ee44399ad9a694307be545d8af4e2711178e547e"
+dependencies = [
+ "tracelogging_macros",
+]
+
+[[package]]
+name = "tracelogging_macros"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95e2d891464ff33bc1814c4cbbb251bae7800458b1efdb6ac8b7c01ee6382563"
 
 [[package]]
 name = "tracing"

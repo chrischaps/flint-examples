@@ -50,6 +50,8 @@ impl SceneRenderer {
         host: &FrameHost<'_>,
     ) -> Option<FrameDescription> {
         let log = *self.frame_log.take()?;
+        // Each render feature's section: its input and its state (#1737)
+        let features = self.describe_features(world);
         let mut names = Namer {
             world,
             meshes: self.mesh_cache.names_by_buffer(),
@@ -60,8 +62,12 @@ impl SceneRenderer {
             page,
             panels,
             notes,
+            targets: held,
+            page_camera,
             ..
         } = log;
+        // The frame's camera: a page's own, else its one view's
+        let camera = page_camera.or_else(|| views.first().and_then(|v| v.camera.clone()));
         let styles = views.last().map(|v| v.styles.clone()).unwrap_or_default();
         let mut views = views.into_iter();
         let (passes, panels) = if panels.is_empty() {
@@ -75,6 +81,7 @@ impl SceneRenderer {
                 .map(|(i, v)| fc::PanelDescription {
                     name: format!("again {}", i + 1),
                     size: v.size,
+                    camera: v.camera,
                     passes: v.passes.into_iter().map(|p| names.pass(p)).collect(),
                 })
                 .collect();
@@ -85,6 +92,7 @@ impl SceneRenderer {
                 .map(|(v, name)| fc::PanelDescription {
                     name,
                     size: v.size,
+                    camera: v.camera,
                     passes: v.passes.into_iter().map(|p| names.pass(p)).collect(),
                 })
                 .collect();
@@ -93,7 +101,13 @@ impl SceneRenderer {
 
         let mut stats = self.collect_stats();
         stats.resolution = self.surface_size.into();
-        let targets = self.frame_targets();
+        let mut targets = self.frame_targets();
+        // What the styles hold themselves, as the capture read them (#1161)
+        for t in held {
+            if !targets.iter().any(|k| k.id == t.id) {
+                targets.push(t);
+            }
+        }
         let style_target_bytes = self.style_target_entries().iter().map(|t| t.bytes).sum();
         let config = self.effective_post_process_config();
         let post_process = flint_schema::post_effects::params()
@@ -122,6 +136,7 @@ impl SceneRenderer {
             casts_shadow,
         };
         let mut described = FrameDescription {
+            camera,
             frame: fc::FrameInfo {
                 index: None,
                 game_time: None,
@@ -158,10 +173,37 @@ impl SceneRenderer {
             passes,
             panels,
             notes,
+            features,
             ..Default::default()
         };
+        self.lay_draw_times(&mut described);
         name_images(&mut described);
         Some(described)
+    }
+
+    /// The scene pass's draws' GPU times a replay gathered (#1203), each on
+    /// its draw; a count that isn't the pass's list is said, not laid.
+    fn lay_draw_times(&self, described: &mut FrameDescription) {
+        let times = self.draw_times.times();
+        if times.is_empty() {
+            return;
+        }
+        let Some(scene) = described.passes.iter_mut().find(|p| p.name == "Scene") else {
+            return;
+        };
+        if times.len() != scene.draws.len() {
+            let note = format!(
+                "the draw times counted {} scene draws where the Scene pass lists {}: \
+                 left off the draws",
+                times.len(),
+                scene.draws.len()
+            );
+            described.notes.push(note);
+            return;
+        }
+        for (draw, ms) in scene.draws.iter_mut().zip(times) {
+            draw.gpu_ms = ms.map(|ms| ms as f32);
+        }
     }
 
     /// Every texture this frame's view draws into or reads, each once.
@@ -216,6 +258,13 @@ impl SceneRenderer {
                 });
             }
         }
+        if let Some(t) = self
+            .selection_outline
+            .as_ref()
+            .and_then(|o| o.mask_texture())
+        {
+            out.push(fc::target("selection_mask", t));
+        }
         let (color, depth) = self.msaa.textures();
         if let Some(t) = color {
             out.push(fc::target("msaa_color", t));
@@ -226,11 +275,16 @@ impl SceneRenderer {
         if let Some(sp) = &self.shadow_pass {
             out.push(fc::target("shadow_map", &sp.shadow_texture));
         }
-        if let Some((t, _)) = &self.water.grab.color {
-            out.push(fc::target("ocean_grab_color", t));
+        // A replay's overdraw view (#1203)
+        if let (true, Some((count, heat))) = (self.overdraw.wanted, self.overdraw_textures()) {
+            out.push(fc::target("overdraw_count", count));
+            out.push(fc::target("overdraw", heat));
         }
-        if let Some((t, _)) = &self.water.grab.depth {
-            out.push(fc::target("ocean_grab_depth", t));
+        // What the render features wrote (#1741: the ocean's grab copies)
+        for f in &self.features.list {
+            for (id, t) in f.targets() {
+                out.push(fc::target(id, &t));
+            }
         }
         out
     }
@@ -248,63 +302,70 @@ impl SceneRenderer {
     }
 
     /// The scene pass's draws, in the order it draws them, each through the
-    /// main pass's own selector (`main_pass_draws`); the culled beside them
-    /// with their reason. `eye` is where this camera's culls were made from.
+    /// main pass's own selector (`main_pass_draws`) and named by the
+    /// pipeline it binds (`main_pipe`); the culled beside them with their
+    /// reason. `eye` is where this camera's culls were made from.
     pub(super) fn log_scene_draws(&self, pass: &mut LoggedPass, eye: [f32; 3]) {
-        for layer in Layer::ALL {
-            for item in self.draws.layer(layer) {
+        let mut placed = Vec::new();
+        for &(_, slot) in self.draws.order() {
+            for item in self.draws.slot(slot) {
                 if let Some(why) = self.cull_reason(item, eye) {
                     pass.culled.push(self.logged_draw(item, Some(why), ""));
                 } else if self.main_pass_draws(item) {
-                    let pipeline = self.main_pipeline_name(item);
+                    // The choice draw_main binds by (#1151); a feature's
+                    // kind draws through its own (ADR 0141)
+                    let pipeline = match &item.draw {
+                        Draw::Feature(d) => d.answers.name,
+                        _ => self.main_pipe(item).map_or("", |p| p.name()),
+                    };
                     pass.draws.push(self.logged_draw(item, None, pipeline));
-                } else if let Draw::Terrain(_) = item.draw {
-                    pass.culled
-                        .push(self.logged_draw(item, Some("frustum"), ""));
                 }
             }
             // What the main pass draws between the list's layers
-            match layer {
-                Layer::Terrain if self.grass.drawing && self.pipelines.grass.is_some() => {
-                    let grass = self.extra_draw("Grass", "grass", self.grass.instance_count);
-                    if self.draws.grass_cut() {
-                        let mut grass = grass;
-                        grass.draw.culled = Some("past the draw limit".into());
-                        pass.culled.push(grass);
-                    } else {
-                        pass.draws.push(grass);
-                    }
-                }
-                Layer::Billboard if self.pipelines.sprite2d.is_some() => {
-                    let drawn = self.draws.sprites_drawn();
-                    for (i, batch) in self.sprite2d_batches.iter().enumerate() {
-                        let mut d =
-                            self.extra_draw("Sprite batch", "sprite2d", batch.instance_count);
-                        d.draw.triangles = batch.instance_count * 2;
+            match slot {
+                // A feature's draws at a band that lists them (#1665: the
+                // sprite package's batches; #1742: the grass package's
+                // blades), each a draw of the pass
+                Slot::Placed { .. } if self.features.lists(slot) => {
+                    let drawn = self.draws.placed_drawn(slot);
+                    let mut i = 0;
+                    self.features.listed_at(slot, |l| {
+                        let mut d = self.extra_draw(l.what, l.pipeline, l.instances);
+                        d.draw.triangles = l.triangles;
                         if i < drawn {
                             pass.draws.push(d);
                         } else {
                             d.draw.culled = Some("past the draw limit".into());
                             pass.culled.push(d);
                         }
+                        i += 1;
+                    });
+                }
+                // A feature's draw at a band that is no item and lists none:
+                // the pass's `also`; nothing for a place idle this frame
+                // (#1742)
+                Slot::Placed { feature, band } => {
+                    let place = crate::feature::Place::Scene(band);
+                    let f = &self.features.list[feature as usize];
+                    if matches!(f.records(place), crate::feature::Records::Idle(_)) {
+                        continue;
+                    }
+                    if f.draws_at(place) {
+                        placed.extend(
+                            self.features
+                                .places
+                                .iter()
+                                .filter(|p| p.feature == feature && p.place == place)
+                                .map(|p| p.label),
+                        );
                     }
                 }
-                Layer::Terrain
-                | Layer::OpaqueStatic
-                | Layer::OpaqueSkinned
-                | Layer::Billboard
-                | Layer::BlendedStatic
-                | Layer::BlendedSkinned
-                | Layer::Echo
-                | Layer::Particles => {}
+                Slot::Layer(_) | Slot::Kind(_) => {}
             }
         }
         let mut also = vec!["Sky"];
         if self.debug_state.mode == DebugMode::WireframeOnly {
             also.push("Wireframe");
-        }
-        if self.water_active() {
-            also.push("Water");
         }
         if self.grid_draw.is_some() {
             also.push("Grid");
@@ -321,6 +382,7 @@ impl SceneRenderer {
         if !self.debug_overlay_draws.is_empty() {
             also.push("Gizmos");
         }
+        also.extend(placed);
         pass.pass.also.extend(also.into_iter().map(String::from));
     }
 
@@ -337,17 +399,13 @@ impl SceneRenderer {
         }
         let lod = match &item.draw {
             Draw::Static(d) => d.lod,
-            Draw::Skinned(_)
-            | Draw::Echo(_)
-            | Draw::Billboard(_)
-            | Draw::Terrain(_)
-            | Draw::Particles(_) => None,
+            Draw::Billboard(_) | Draw::Feature(_) => None,
         };
         let Some(lod) = lod else {
             return Some("lod");
         };
         let d = distance_to_box(eye, lod.ref_min, lod.ref_max);
-        let far = lod.band.draw_distance * self.lod_settings.draw_distance_scale;
+        let far = lod.band.draw_distance * self.quality.draw_distance_scale;
         Some(if d >= far { "draw distance" } else { "lod" })
     }
 
@@ -369,45 +427,26 @@ impl SceneRenderer {
                 d.double_sided,
                 None,
             ),
-            Draw::Skinned(d) => (
-                key(&d.vertex_buffer),
-                material(&d.material_buffer),
-                d.index_count / 3,
-                1,
-                d.double_sided,
-                None,
-            ),
-            Draw::Echo(d) => (
-                key(&d.vertex_buffer),
-                material(&d.material_buffer),
-                d.index_count / 3,
-                1,
-                false,
-                None,
-            ),
             Draw::Billboard(_) => (None, None, 2, 1, false, Some("billboard quad".to_string())),
-            Draw::Terrain(n) => {
-                let t = self
-                    .terrain
-                    .draws
-                    .get(*n as usize)
-                    .map_or(0, |d| d.index_count / 3);
-                (None, None, t, 1, false, Some(format!("terrain chunk {n}")))
-            }
-            Draw::Particles(n) => {
-                let count = self
-                    .particle_draws
-                    .get(*n as usize)
-                    .map_or(0, |d| d.instance_count);
-                (
+            Draw::Feature(d) => match &d.mesh {
+                Some(m) => (
+                    key(&m.vertex),
+                    m.kept.as_ref().and_then(|k| material(&k.material)),
+                    m.index_count / 3,
+                    1,
+                    m.double_sided,
+                    None,
+                ),
+                // What it says it draws (#1738: particles' quads)
+                None => (
                     None,
                     None,
-                    count * 2,
-                    count,
+                    d.triangles,
+                    1,
                     false,
-                    Some(format!("particle draw {n}")),
-                )
-            }
+                    Some(format!("{} draw {}", d.answers.name, d.index)),
+                ),
+            },
         };
         LoggedDraw {
             entity: item.entity,
@@ -415,7 +454,7 @@ impl SceneRenderer {
             material_key,
             draw: DrawDescription {
                 kind: item.draw.kind().to_string(),
-                layer: item.layer().label().to_string(),
+                layer: item.slot_label().to_string(),
                 blend: blend_name(item.blend).to_string(),
                 vertex: match item.vertex {
                     VertexStage::Plain => "plain",
@@ -434,7 +473,7 @@ impl SceneRenderer {
         }
     }
 
-    /// A draw that isn't a list item (grass, a 2D sprite batch).
+    /// A draw that isn't a list item (a feature's listed draw).
     fn extra_draw(&self, kind: &str, pipeline: &str, instances: u32) -> LoggedDraw {
         LoggedDraw {
             entity: None,
@@ -448,57 +487,6 @@ impl SceneRenderer {
                 pipeline: pipeline.to_string(),
                 instances,
                 ..Default::default()
-            },
-        }
-    }
-
-    /// The pipeline [`draw_main`](Self::draw_main) draws `item` through, by
-    /// the same choices it makes (kind, blend, vertex stage, sides).
-    fn main_pipeline_name(&self, item: &DrawItem) -> &'static str {
-        let woozy_static = item.wooze().is_some() && self.pipelines.wooze_standard.is_some();
-        let woozy_skinned = item.wooze().is_some() && self.pipelines.wooze_skinned.is_some();
-        let opaque = item.blend == Blend::Opaque;
-        let mode = item.blend.mesh_mode();
-        let blended = |woozy: bool, skinned: bool| match (woozy, skinned, mode) {
-            (true, _, crate::pipeline::BlendMode::Alpha) => "wooze alpha (back, then front)",
-            (true, _, crate::pipeline::BlendMode::Additive) => "wooze additive",
-            (true, _, crate::pipeline::BlendMode::Multiply) => "wooze multiply",
-            (false, false, crate::pipeline::BlendMode::Alpha) => "pbr alpha (back, then front)",
-            (false, false, crate::pipeline::BlendMode::Additive) => "pbr additive",
-            (false, false, crate::pipeline::BlendMode::Multiply) => "pbr multiply",
-            (false, true, crate::pipeline::BlendMode::Alpha) => "skinned alpha (back, then front)",
-            (false, true, crate::pipeline::BlendMode::Additive) => "skinned additive",
-            (false, true, crate::pipeline::BlendMode::Multiply) => "skinned multiply",
-        };
-        match &item.draw {
-            Draw::Terrain(_) => "terrain",
-            Draw::Static(d) if opaque => match (d.is_wireframe, woozy_static, d.double_sided) {
-                (true, _, _) => "line",
-                (false, true, true) => "wooze opaque double-sided",
-                (false, true, false) => "wooze opaque",
-                (false, false, true) => "pbr double-sided",
-                (false, false, false) => "pbr",
-            },
-            Draw::Static(_) => blended(woozy_static, false),
-            Draw::Skinned(d) if opaque => match (woozy_skinned, d.double_sided) {
-                (true, true) => "wooze skinned double-sided",
-                (true, false) => "wooze skinned",
-                (false, true) => "skinned double-sided",
-                (false, false) => "skinned",
-            },
-            Draw::Skinned(d) if d.soft_edge_only && !woozy_skinned => "skinned soft edge",
-            Draw::Skinned(_) => blended(woozy_skinned, true),
-            Draw::Billboard(_) => "billboard",
-            Draw::Echo(_) if item.blend == Blend::Lighten => "echo lighten",
-            Draw::Echo(_) => "skinned alpha (echo)",
-            Draw::Particles(n) => match self.particle_draws.get(*n as usize).map(|d| d.blend) {
-                Some(flint_particles::ParticleBlendMode::Alpha) => "particles alpha",
-                Some(flint_particles::ParticleBlendMode::Premultiplied) => {
-                    "particles premultiplied"
-                }
-                Some(flint_particles::ParticleBlendMode::Additive) => "particles additive",
-                Some(flint_particles::ParticleBlendMode::Multiply) => "particles multiply",
-                None => "particles",
             },
         }
     }
@@ -541,7 +529,7 @@ impl SceneRenderer {
         if !self.lights.scene_shadows() {
             return "the scene says [environment] shadows = false".into();
         }
-        "no sun gives light and no spot casts".into()
+        "no sun gives light and no spot or point light casts".into()
     }
 }
 

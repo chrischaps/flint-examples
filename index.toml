@@ -385,6 +385,18 @@ scene = "rolling_meadow.scene.toml"
 topic = "world"
 purpose = "Rolling hills of stylized grass in golden-hour light"
 
+# The Mountain is the terrain package's own example (Flint #1826), kept in
+# the engine beside the package's code and held there by its own index and
+# CI. It is listed here from the engine subtree, not copied: the walk for
+# scenes on disk passes over engine/, but an entry may name a scene in it,
+# and that scene resolves its schemas and scripts by the engine's own
+# flint.toml. A subtree pull brings its changes with it (Flint #1868).
+[[example]]
+scene = "engine/packages/terrain/examples/mountain/mountain.scene.toml"
+topic = "world"
+purpose = "The Mountain: a 2 km slope with a bowl, an open apron, a glade and a forest of 2,000-odd pines, on four snow layers, with distance LOD; a ball rolled into the trees and a camera flight held to a frame time (Flint #1826)"
+packages = ["terrain", "physics"]
+
 [[example]]
 scene = "mesh_meadow.scene.toml"
 topic = "world"

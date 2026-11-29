@@ -11,11 +11,32 @@ use std::process::Command;
 const FLINT: &str = env!("CARGO_BIN_EXE_flint");
 
 /// The fixture folders: the scenes the goldens and CLI tests load, and the
-/// golden suite's own.
+/// golden suite's own. Each package's goldens' scenes are checked too
+/// ([`folders`], #1745).
 const FOLDERS: &[&str] = &[
     "tests/fixtures/scenes",
     "crates/flint-cli/tests/golden/fixtures",
 ];
+
+/// [`FOLDERS`], then every `packages/<name>/goldens/scenes`, from the root.
+fn folders() -> Vec<String> {
+    let mut all: Vec<String> = FOLDERS.iter().map(|f| f.to_string()).collect();
+    let mut packaged: Vec<String> = std::fs::read_dir(repo().join("packages"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().join("goldens/scenes").is_dir())
+        .map(|e| {
+            format!(
+                "packages/{}/goldens/scenes",
+                e.file_name().to_string_lossy()
+            )
+        })
+        .collect();
+    packaged.sort();
+    assert!(!packaged.is_empty(), "no package has goldens' scenes");
+    all.extend(packaged);
+    all
+}
 
 /// Errors kept on purpose: (file, code, why).
 const KEPT: &[(&str, &str, &str)] = &[
@@ -37,7 +58,8 @@ const KEPT: &[(&str, &str, &str)] = &[
 ];
 // `styles/darkroom.shader.toml` was kept here from #1056 until #984: it
 // borrowed its images from the examples by a `../` path, which an image
-// option refuses. The fixtures hold their own copies now, and it loads.
+// option refuses. The fixtures hold their own copies now, and it loads;
+// the golden `user-style-darkroom` draws it, so CI notices if it stops.
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -68,8 +90,8 @@ fn kept(file: &str, code: &str) -> bool {
 fn no_fixture_has_an_error_diagnostic_but_those_kept_on_purpose() {
     let mut unexpected = Vec::new();
     let mut seen = Vec::new();
-    for folder in FOLDERS {
-        let doc = check(folder);
+    for folder in folders() {
+        let doc = check(&folder);
         let diagnostics = doc["diagnostics"].as_array().expect("a diagnostics list");
         for d in diagnostics.iter().filter(|d| d["severity"] == "error") {
             let file = d["file"].as_str().unwrap_or("").replace('\\', "/");
