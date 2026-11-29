@@ -95,18 +95,22 @@ fn a_sheared_entity_is_bounded_and_lit_by_its_own_matrix() {
 /// history in them (#270); a real resize still drops them.
 #[test]
 fn a_render_scale_step_keeps_the_style_targets() {
-    let Ok(ctx) = pollster::block_on(crate::HeadlessContext::new(64, 64)) else {
-        return; // no adapter here
+    // The binary's shared device (#1275)
+    let Some(gpu) = crate::shared_gpu::lease() else {
+        crate::gpu_select::skip_without_gpu("no GPU adapter");
+        return;
     };
+    let ctx = gpu.gpu;
     let mut renderer = super::SceneRenderer::new_headless(
         &ctx.device,
         &ctx.queue,
-        ctx.format,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
         64,
         64,
         super::RendererConfig {
             show_grid: false,
             sample_count: 1,
+            ..Default::default()
         },
     );
     let probe = |r: &super::SceneRenderer| {
@@ -126,4 +130,63 @@ fn a_render_scale_step_keeps_the_style_targets() {
     assert!(std::sync::Arc::ptr_eq(&before, &probe(&renderer)));
     renderer.resize_postprocess(&ctx.device, 128, 64);
     assert!(!std::sync::Arc::ptr_eq(&before, &probe(&renderer)));
+}
+
+/// Every pipeline the main and shadow passes can draw through has a name
+/// of its own (#1151), so a frame's description tells any two apart. The
+/// names come from the same choice the passes bind by, a match with no
+/// wildcard, so a new choice can't compile without one; this holds that
+/// no two share it.
+#[test]
+fn every_main_and_shadow_pipeline_has_a_name_of_its_own() {
+    use super::render_passes::{CasterPipe, MainPipe};
+    use crate::pipeline::BlendMode;
+    let bools = [false, true];
+    let modes = [BlendMode::Alpha, BlendMode::Additive, BlendMode::Multiply];
+    let mut main = vec![MainPipe::Line, MainPipe::Billboard];
+    for woozy in bools {
+        for double_sided in bools {
+            main.push(MainPipe::Mesh {
+                woozy,
+                double_sided,
+            });
+            // #1824's instanced pair, and its casters', once each
+            if !woozy {
+                main.push(MainPipe::MeshInstanced { double_sided });
+            }
+        }
+        for mode in modes {
+            main.push(MainPipe::MeshBlended { woozy, mode });
+        }
+    }
+    let mut casters = Vec::new();
+    for woozy in bools {
+        for double_sided in bools {
+            casters.push(CasterPipe::Mesh {
+                woozy,
+                double_sided,
+            });
+            casters.push(CasterPipe::Skinned {
+                woozy,
+                double_sided,
+            });
+            if !woozy {
+                casters.push(CasterPipe::MeshInstanced { double_sided });
+            }
+        }
+    }
+    let names: Vec<&str> = main
+        .iter()
+        .map(|p| p.name())
+        .chain(casters.iter().map(|p| p.name()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        assert!(!name.is_empty());
+        assert!(seen.insert(*name), "two pipelines are named {name:?}");
+    }
+    // The particles' four are their feature's since #1738, the terrain's
+    // three since #1740, the skinned meshes' and echoes' thirteen the rig's
+    // since #1744; #1824 added the instanced pair to each pass
+    assert_eq!(names.len(), 14 + 10);
 }

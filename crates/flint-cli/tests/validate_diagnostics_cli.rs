@@ -395,7 +395,7 @@ fn one_mistake_in_living_or_wooze_is_one_diagnostic_with_its_field() {
             "living",
             "unknown-field",
             "shadowz",
-            "error[unknown-field] [living] shadowz: `living` has no field `shadowz`\n      \
+            "error[unknown-field] 5:1 [living] shadowz: `living` has no field `shadowz`\n      \
              hint: did you mean `shadows`?; the scene does not load until the table fits\n",
         ),
         (
@@ -403,14 +403,14 @@ fn one_mistake_in_living_or_wooze_is_one_diagnostic_with_its_field() {
             "living",
             "bad-type",
             "softness",
-            "error[bad-type] [living] softness:",
+            "error[bad-type] 5:1 [living] softness:",
         ),
         (
             "wooze.scene.toml",
             "wooze",
             "unknown-field",
             "gilde",
-            "error[unknown-field] [wooze] gilde: `wooze` has no field `gilde`",
+            "error[unknown-field] 5:1 [wooze] gilde: `wooze` has no field `gilde`",
         ),
     ] {
         let o = flint(&dir, &["validate", scene]);
@@ -430,6 +430,65 @@ fn one_mistake_in_living_or_wooze_is_one_diagnostic_with_its_field() {
             (&"error".into(), &code.into(), &table.into(), &field.into()),
             "{d:#?}"
         );
+        // #1061: at the key that is wrong
+        assert_eq!((&d["line"], &d["column"]), (&5.into(), &1.into()), "{d:#?}");
+    }
+}
+
+/// #1061: a wrong TOML type in a typed table (`[camera]`, `[environment]`,
+/// `[post_process]`) refuses the load, as it did, and is one `bad-type`
+/// naming its field and line, from `flint validate` and `flint check` alike:
+/// no `toml-parse` beside it. Each such table is named, where the parse
+/// stopped at the first.
+#[test]
+fn a_wrong_type_in_a_typed_table_is_bad_type_by_field() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("validate_diagnostics_cli")
+        .join("typed_1061");
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let manifest = format!(
+        "[project]\nschemas = [\"{}\"]\n",
+        engine.display().to_string().replace('\\', "/")
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("flint.toml"), manifest).unwrap();
+    std::fs::write(
+        dir.join("wide.scene.toml"),
+        "[scene]\nname = \"Wide\"\n\n[camera]\nposition = [0, 2, 8]\nfov = \"wide\"\n\n\
+         [environment]\ndiffuse_wrap = \"soft\"\n\n[entities.rock]\n",
+    )
+    .unwrap();
+
+    let o = flint(&dir, &["validate", "wide.scene.toml"]);
+    let out = stdout(&o);
+    assert_eq!(o.status.code(), Some(1), "the scene does not load: {out}");
+    assert!(out.starts_with("wide.scene.toml: 2 errors\n"), "{out}");
+    for said in [
+        "  error[bad-type] 6:1 [camera] fov: expected f32, got string\n      \
+         hint: the scene does not load until the table fits\n",
+        "  error[bad-type] 9:1 [environment] diffuse_wrap: expected f32, got string\n",
+    ] {
+        assert!(out.contains(said), "missing:\n{said}\nin:\n{out}");
+    }
+    assert!(!out.contains("toml-parse"), "{out}");
+
+    for args in [
+        &["validate", "wide.scene.toml", "--format", "json"][..],
+        &["check", "wide.scene.toml", "--json"][..],
+    ] {
+        let o = flint(&dir, args);
+        let doc: serde_json::Value = serde_json::from_str(&stdout(&o)).expect("one JSON document");
+        let found = doc["diagnostics"].as_array().unwrap();
+        assert_eq!(found.len(), 2, "{args:?}: {found:#?}");
+        let fov = &found[0];
+        assert_eq!(
+            (&fov["code"], &fov["table"], &fov["field"]),
+            (&"bad-type".into(), &"camera".into(), &"fov".into()),
+            "{args:?}: {fov:#?}"
+        );
+        assert_eq!((&fov["line"], &fov["column"]), (&6.into(), &1.into()));
+        assert_eq!(found[1]["table"], "environment", "{args:?}");
     }
 }
 
@@ -473,7 +532,11 @@ fn catalog_assets_pass_and_effect_sequence_colour_and_collider_mistakes_are_name
         ("schemas/components/rigidbody.toml", "[component.rigidbody]\n"),
         ("assets/oak_table.asset.toml", sidecar.as_str()),
         (stored.as_str(), "glTF"),
-        ("particles/fire.particles.toml", "name = \"campfire\"\n"),
+        // An effect that loads (#1724 checks that it does): one emitter
+        (
+            "particles/fire.particles.toml",
+            "name = \"campfire\"\n\n[[emitters]]\nname = \"flames\"\n",
+        ),
         ("animations/greet.sequence.toml", "name = \"wave\"\n"),
         (
             "scenes/props.scene.toml",
@@ -517,6 +580,58 @@ fn catalog_assets_pass_and_effect_sequence_colour_and_collider_mistakes_are_name
     let out = stdout(&o);
     assert!(!out.contains("oak_table"), "{out}");
     assert!(out.contains("particle effect 'fire' not found"), "{out}");
+}
+
+/// #1768: a `collider.model` naming a procgen spec (its `[meta] name`, not
+/// its file's) is found as a `model.asset` naming one is, by `validate` and
+/// by `check`. The collider schema is the physics package's own file, so
+/// the test holds the engine's field type; one name nothing has is still
+/// missing, and says it may be a spec.
+#[test]
+fn a_collider_model_naming_a_spec_is_found_as_a_model_asset_is() {
+    const COLLIDER: &str =
+        include_str!("../../../packages/physics/schemas/components/collider.toml");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("validate_diagnostics_cli")
+        .join("collider_spec_1768");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (path, text) in [
+        ("flint.toml", MANIFEST),
+        ("schemas/components/collider.toml", COLLIDER),
+        (
+            "schemas/components/rigidbody.toml",
+            "[component.rigidbody]\n",
+        ),
+        (
+            "specs/ramp_hull.procgen.toml",
+            "generator = \"mock\"\n[meta]\nname = \"ramp_collider\"\nversion = \"1.0.0\"\n",
+        ),
+        (
+            "scenes/ramp.scene.toml",
+            "[scene]\nname = \"Ramp\"\n\n\
+             [entities.ramp.rigidbody]\nbody_type = \"static\"\n\
+             [entities.ramp.collider]\nshape = \"mesh\"\nmodel = \"ramp_collider\"\n\n\
+             [entities.chute.rigidbody]\nbody_type = \"static\"\n\
+             [entities.chute.collider]\nshape = \"mesh\"\nmodel = \"chute_collider\"\n",
+        ),
+    ] {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    for command in ["validate", "check"] {
+        let o = flint(&dir, &[command, "scenes/ramp.scene.toml"]);
+        let out = stdout(&o);
+        assert_eq!(o.status.code(), Some(1), "{command}: {out}");
+        assert!(!out.contains("ramp_collider"), "{command}: {out}");
+        assert!(
+            out.contains(
+                "error[missing-asset] entity 'chute' collider.model: model or procgen spec \
+                 'chute_collider' not found"
+            ),
+            "{command}: {out}"
+        );
+    }
 }
 
 /// The ticket's fourth box: a file that is not TOML is named, by validate

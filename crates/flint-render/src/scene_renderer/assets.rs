@@ -44,20 +44,15 @@ impl SceneRenderer {
     pub fn clear_model_data(&mut self) {
         self.mesh_cache.clear();
         self.draw_bind_cache.clear();
-        self.skinning.bone_binds.clear();
         self.box_mesh_cache.clear();
         if let Some(tc) = &mut self.texture_cache {
             tc.clear_user_textures();
         }
         self.draws.clear_extracted();
-        self.sprite2d_batches.clear();
         self.wireframe_overlay_draws.clear();
         self.normal_arrow_draws.clear();
         self.skeleton_overlay_draws.clear();
         self.debug_overlay_draws.clear();
-        self.particle_draws.clear();
-        self.draws.set_particles(std::iter::empty());
-        self.particle_texture_bind_groups.clear();
         self.bitmap_font_cache.clear();
         self.bitmap_font_scope = None;
     }
@@ -94,15 +89,13 @@ impl SceneRenderer {
         import_result: &ImportResult,
     ) {
         flint_core::scope!("upload_model", name);
-        if let Some(sp) = &self.pipelines.skinned {
-            self.mesh_cache.upload_skinned(
-                device,
-                name,
-                import_result,
-                super::SKINNED_MODEL_FALLBACK_COLOR,
-                &sp.bone_bind_group_layout,
-            );
-        }
+        self.mesh_cache.upload_skinned(
+            device,
+            name,
+            import_result,
+            super::SKINNED_MODEL_FALLBACK_COLOR,
+            &self.layouts.bone_bind_group_layout,
+        );
 
         // Also upload textures, namespaced by asset name
         let both = self.upload_model_textures(device, queue, name, import_result);
@@ -351,6 +344,7 @@ impl SceneRenderer {
         material: flint_import::ImportedMaterial,
     ) {
         self.ray_meshes.remove(name);
+        self.runtime_mesh_generation += 1;
         self.mesh_cache
             .upload_procedural(device, name, vertices, indices, material);
     }
@@ -368,6 +362,7 @@ impl SceneRenderer {
         )>,
     ) {
         self.ray_meshes.remove(name);
+        self.runtime_mesh_generation += 1;
         self.mesh_cache.upload_procedural_parts(device, name, parts);
     }
 
@@ -424,6 +419,22 @@ impl SceneRenderer {
                 self.ray_meshes.remove(name);
             }
         }
+        self.runtime_mesh_generation += 1;
+    }
+
+    /// The triangles the mesh `name` was made a ray target with, if it is
+    /// one. A `mesh` or `convex` collider on an entity drawing a runtime
+    /// mesh takes these (#1222).
+    pub fn ray_mesh(&self, name: &str) -> Option<&Arc<flint_geometry::ray_mesh::RayMesh>> {
+        self.ray_meshes.get(name)
+    }
+
+    /// A number that changes whenever a runtime mesh is uploaded or
+    /// removed, or made or unmade a ray target: a host that keeps
+    /// something of them (the player's mesh colliders, #1222) looks again
+    /// only when it moves.
+    pub fn runtime_mesh_generation(&self) -> u64 {
+        self.runtime_mesh_generation
     }
 
     /// The ray targets as the last `update_from_world` found them: each
@@ -440,6 +451,7 @@ impl SceneRenderer {
     /// they have one) until a mesh with that name is uploaded again (ADR 0074).
     pub fn remove_mesh(&mut self, name: &str) -> bool {
         self.ray_meshes.remove(name);
+        self.runtime_mesh_generation += 1;
         self.mesh_cache.remove(name)
     }
 

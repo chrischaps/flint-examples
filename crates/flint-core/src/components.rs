@@ -1,12 +1,14 @@
 //! Engine component name constants.
 //!
 //! Use these instead of bare string literals so the compiler catches typos.
-//! A feature crate owns the names of its own components (#754):
-//! `flint_geometry::components` (ocean, water body, splines) and
-//! `flint_wooze::components` (shallow wooze), so adding one rebuilds that
-//! crate's readers, not the engine. `LIVING_PROP` and `MUSIC_SESSION` stay
-//! here: a player built without living props or music still names them to
-//! say so (`flint-player`'s `missing_features.rs`).
+//! A feature crate owns the names of its own components (#754, #1330):
+//! `flint_geometry::components` (ocean, water body, splines),
+//! `flint_wooze::components` (shallow wooze), `flint_living::components`
+//! (living props), `flint_music::components` (the music session) and
+//! `flint_sprite::components` (the 2D UI's anchors, fills and parallax), so
+//! adding one rebuilds that crate's readers, not the engine. A player built
+//! without living props or music writes the names it says so by itself
+//! (`flint-player`'s `missing_features.rs`).
 
 // --- Spatial ---
 pub const TRANSFORM: &str = "transform";
@@ -18,6 +20,11 @@ pub const MATERIAL: &str = "material";
 pub const MATERIAL_OVERRIDES: &str = "material_overrides";
 pub const MODEL: &str = "model";
 pub const BOUNDS: &str = "bounds";
+/// The sprite package's component (#1665), by the kernel's name for it: the
+/// one spelling the kernel's readers of its `texture` use (the texture
+/// loads, the player's late and missing textures, `flint check`'s asset
+/// fields) and the packages that read a sprite's size or rect (physics,
+/// flipbook).
 pub const SPRITE: &str = "sprite";
 pub const LIGHT: &str = "light";
 /// `visibility { visible = false }` keeps an entity and its descendants out of
@@ -37,7 +44,6 @@ pub const ANIMATOR: &str = "animator";
 pub const SKELETON: &str = "skeleton";
 pub const SPRITE_ANIMATOR: &str = "sprite_animator";
 pub const IK_TWO_BONE: &str = "ik_two_bone";
-pub const LIVING_PROP: &str = "living_prop";
 
 // --- Physics ---
 pub const RIGIDBODY: &str = "rigidbody";
@@ -48,10 +54,6 @@ pub const CHARACTER_CONTROLLER: &str = "character_controller";
 // --- Audio ---
 pub const AUDIO_SOURCE: &str = "audio_source";
 pub const AUDIO_TRIGGER: &str = "audio_trigger";
-/// A scene's suite (#745): its stems play on their buses, sample-locked, and
-/// scripts read the beat; with a `chart`, the rhythm layer judges it too.
-/// Read by flint-player's music subsystem.
-pub const MUSIC_SESSION: &str = "music_session";
 
 // --- Particles ---
 pub const PARTICLE_EMITTER: &str = "particle_emitter";
@@ -69,7 +71,8 @@ pub const BONE_PROBE: &str = "bone_probe";
 pub const SKY: &str = "sky";
 
 // --- UI ---
-pub const SCREEN_ANCHOR: &str = "screen_anchor";
+/// The sprite package's 2D text (#1665), by the kernel's name for it: the
+/// renderer loads the fonts it names with the scene's textures
+/// (`SceneRenderer::load_ui_font`). Its anchors, fills and parallax are
+/// `flint_sprite::components`'.
 pub const UI_TEXT: &str = "ui_text";
-pub const UI_FILL: &str = "ui_fill";
-pub const PARALLAX: &str = "parallax";

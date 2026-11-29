@@ -80,6 +80,15 @@ pub trait ScriptHost {
     fn set_bus_volume(&mut self, bus: String, volume: f64) {
         self.unsupported("set_bus_volume");
     }
+    /// The player's own volume for a bus, by name, saved between runs
+    /// (#1217).
+    fn set_user_bus_volume(&mut self, bus: String, volume: f64) {
+        self.unsupported("set_user_bus_volume");
+    }
+    /// A mixer bus's own low-pass cutoff, Hz, by the bus's name (#1218).
+    fn set_bus_lowpass(&mut self, bus: String, hz: f64) {
+        self.unsupported("set_bus_lowpass");
+    }
 
     // ── Events and the log ──
     /// A custom event for scripts' `on_event` (and the engine's own, such as
@@ -98,18 +107,6 @@ pub trait ScriptHost {
     }
 
     // ── Particles ──
-    fn emit_burst(&mut self, entity: EntityId, count: i64) {
-        self.unsupported("emit_burst");
-    }
-    fn play_effect(&mut self, handle: u64, name: String, position: (f64, f64, f64)) {
-        self.unsupported("play_effect");
-    }
-    fn stop_effect(&mut self, handle: u64) {
-        self.unsupported("stop_effect");
-    }
-    fn set_effect_param(&mut self, handle: u64, param: String, value: f64) {
-        self.unsupported("set_effect_param");
-    }
 
     // ── Styles ──
     fn set_entity_style(&mut self, entity: EntityId, style: String) {
@@ -127,16 +124,6 @@ pub trait ScriptHost {
         easing: String,
     ) {
         self.unsupported("tween_style_param");
-    }
-    fn tween(
-        &mut self,
-        entity: EntityId,
-        path: String,
-        target: toml::Value,
-        seconds: f64,
-        easing: flint_core::tween::Easing,
-    ) {
-        self.unsupported("tween");
     }
     fn clear_entity_style(&mut self, entity: EntityId) {
         self.unsupported("clear_entity_style");
@@ -166,19 +153,6 @@ pub trait ScriptHost {
     fn set_camera_cut_detection(&mut self, enabled: bool) {
         self.unsupported("set_camera_cut_detection");
     }
-    // ── Comic panels (#880) ──
-    fn set_panels(&mut self, layout: toml::Table) {
-        self.unsupported("set_panels");
-    }
-    fn set_panel(&mut self, name: String, keys: toml::Table) {
-        self.unsupported("set_panel");
-    }
-    fn remove_panel(&mut self, name: String) {
-        self.unsupported("remove_panel");
-    }
-    fn clear_panels(&mut self) {
-        self.unsupported("clear_panels");
-    }
     fn rumble(&mut self, pad: i64, strength: f64, seconds: f64) {
         self.unsupported("rumble");
     }
@@ -186,6 +160,10 @@ pub trait ScriptHost {
     /// `seconds` 0 is a cut, above it a cross-fade (#496).
     fn set_look(&mut self, name: Option<String>, seconds: f64) {
         self.unsupported("set_look");
+    }
+    /// `prepare_look(name)` (#1121): build the look's styles ahead.
+    fn prepare_look(&mut self, name: String) {
+        self.unsupported("prepare_look");
     }
 
     // ── The frame: camera, post-processing, render settings ──
@@ -249,11 +227,6 @@ pub trait ScriptHost {
     fn unload_chunk(&mut self, chunk_id: String) {
         self.unsupported("unload_chunk");
     }
-
-    // ── Physics ──
-    fn set_velocity_2d(&mut self, entity: EntityId, vx: f64, vy: f64) {
-        self.unsupported("set_velocity_2d");
-    }
 }
 
 /// Carry out `cmd` on `host`: the one place a `ScriptCommand` is taken
@@ -272,6 +245,8 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
         } => host.play_sound_at(handle, name, position, play, distances, rolloff),
         C::StopSound { sound, fade } => host.stop_sound(sound, fade),
         C::SetBusVolume { bus, volume } => host.set_bus_volume(bus, volume),
+        C::SetUserBusVolume { bus, volume } => host.set_user_bus_volume(bus, volume),
+        C::SetBusLowpass { bus, hz } => host.set_bus_lowpass(bus, hz),
         C::SetSoundVolume {
             handle,
             volume,
@@ -280,18 +255,6 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
         C::SetAudioLowpass { cutoff_hz } => host.set_audio_lowpass(cutoff_hz),
         C::FireEvent { name, data } => host.fire_event(name, data),
         C::Log { level, message } => host.log(level, message),
-        C::EmitBurst { entity, count } => host.emit_burst(entity, count),
-        C::PlayEffect {
-            handle,
-            name,
-            position,
-        } => host.play_effect(handle, name, position),
-        C::StopEffect { handle } => host.stop_effect(handle),
-        C::SetEffectParam {
-            handle,
-            param,
-            value,
-        } => host.set_effect_param(handle, param, value),
         C::SetEntityStyle { entity, style } => host.set_entity_style(entity, style),
         C::SetStyleParam {
             entity,
@@ -305,13 +268,6 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
             seconds,
             easing,
         } => host.tween_style_param(entity, param, target, seconds, easing),
-        C::Tween {
-            entity,
-            path,
-            target,
-            seconds,
-            easing,
-        } => host.tween(entity, path, target, seconds, easing),
         C::ClearEntityStyle { entity } => host.clear_entity_style(entity),
         C::SetPostStyle { style, enabled } => host.set_post_style(style, enabled),
         C::SetPostStyleParam {
@@ -329,16 +285,13 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
         C::ResetPostStyle { style } => host.reset_post_style(style),
         C::ResetStyleHistory => host.reset_style_history(),
         C::SetCameraCutDetection { enabled } => host.set_camera_cut_detection(enabled),
-        C::SetPanels { layout } => host.set_panels(layout),
-        C::SetPanel { name, keys } => host.set_panel(name, keys),
-        C::RemovePanel { name } => host.remove_panel(name),
-        C::ClearPanels => host.clear_panels(),
         C::Rumble {
             pad,
             strength,
             seconds,
         } => host.rumble(pad, strength, seconds),
         C::SetLook { name, seconds } => host.set_look(name, seconds),
+        C::PrepareLook { name } => host.prepare_look(name),
         C::SetCamera { camera } => host.set_camera(camera),
         C::SetPostProcess { post } => host.set_post_process(post),
         C::SetRenderMode { mode, params } => host.set_render_mode(mode, params),
@@ -364,7 +317,6 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
             chunk_id,
         } => host.load_chunk(path, offset_x, offset_y, chunk_id),
         C::UnloadChunk { chunk_id } => host.unload_chunk(chunk_id),
-        C::SetVelocity2D { entity, vx, vy } => host.set_velocity_2d(entity, vx, vy),
     }
 }
 
@@ -384,17 +336,14 @@ pub fn command_name(cmd: &ScriptCommand) -> Option<&'static str> {
         C::StopSound { .. } => "stop_sound",
         C::SetSoundVolume { .. } => "set_sound_volume",
         C::SetBusVolume { .. } => "set_bus_volume",
+        C::SetUserBusVolume { .. } => "set_user_bus_volume",
+        C::SetBusLowpass { .. } => "set_bus_lowpass",
         C::SetAudioLowpass { .. } => "set_audio_lowpass",
         C::FireEvent { .. } => "fire_event",
         C::Log { .. } => return None,
-        C::EmitBurst { .. } => "emit_burst",
-        C::PlayEffect { .. } => "play_effect",
-        C::StopEffect { .. } => "stop_effect",
-        C::SetEffectParam { .. } => "set_effect_param",
         C::SetEntityStyle { .. } => "set_entity_style",
         C::SetStyleParam { .. } => "set_style_param",
         C::TweenStyleParam { .. } => "tween_style_param",
-        C::Tween { .. } => "tween",
         C::ClearEntityStyle { .. } => "clear_entity_style",
         C::SetPostStyle { .. } => "set_post_style",
         C::SetPostStyleParam { .. } => "set_post_style_param",
@@ -402,12 +351,9 @@ pub fn command_name(cmd: &ScriptCommand) -> Option<&'static str> {
         C::ResetPostStyle { .. } => "reset_post_style",
         C::ResetStyleHistory => "reset_style_history",
         C::SetCameraCutDetection { .. } => "set_camera_cut_detection",
-        C::SetPanels { .. } => "set_panels",
-        C::SetPanel { .. } => "set_panel",
-        C::RemovePanel { .. } => "remove_panel",
-        C::ClearPanels => "clear_panels",
         C::Rumble { .. } => "rumble",
         C::SetLook { .. } => "set_look",
+        C::PrepareLook { .. } => "prepare_look",
         C::SetCamera { .. } => "set_camera_*",
         C::SetPostProcess { .. } => "set_post",
         C::SetRenderMode { .. } => "set_render_mode",
@@ -425,7 +371,6 @@ pub fn command_name(cmd: &ScriptCommand) -> Option<&'static str> {
         C::ReplaceState { .. } => "replace_state",
         C::LoadChunk { .. } => "load_chunk",
         C::UnloadChunk { .. } => "unload_chunk",
-        C::SetVelocity2D { .. } => "set_velocity_2d",
     })
 }
 

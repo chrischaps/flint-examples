@@ -1,5 +1,6 @@
 //! wgpu render context setup
 
+use crate::gpu_counts::CountedDevice;
 use std::sync::Arc;
 use thiserror::Error;
 use winit::window::Window;
@@ -52,6 +53,11 @@ pub struct RenderContext {
     /// [`Self::present_mode_in_use`] can say which one an `Auto` mode
     /// became (#380).
     pub supported_present_modes: Vec<wgpu::PresentMode>,
+    /// The swapchain's color space and why it was chosen (#1356).
+    pub output: crate::hdr_output::OutputChoice,
+    /// The stage, HUD overlay and output pass while the window presents
+    /// HDR; `None` on the sRGB swapchain.
+    pub hdr: Option<crate::hdr_output::HdrOutput>,
 }
 
 /// The present mode wgpu configures for `requested` on a surface offering
@@ -76,9 +82,126 @@ pub fn resolve_present_mode(
         .unwrap_or(P::Fifo)
 }
 
+/// How frames reach the display (#1149): `flint play --vsync`, or its
+/// alias `FLINT_VSYNC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Vsync {
+    /// Wait for vsync (Fifo): the default.
+    #[default]
+    Fifo,
+    /// Unlocked (Immediate where the surface has it): real frame times for
+    /// perf runs, with tearing.
+    Off,
+    /// Render uncapped and show the newest frame at each refresh: no
+    /// tearing, no Fifo stall. On an Optimus laptop Fifo has been seen
+    /// pacing at ~7 Hz against a virtual display; mailbox sidesteps it.
+    Mailbox,
+}
+
+impl Vsync {
+    /// The words `--vsync` and `FLINT_VSYNC` take, in `flint env`'s order.
+    pub const WORDS: [&'static str; 7] = ["1", "on", "fifo", "0", "off", "immediate", "mailbox"];
+
+    /// Read one of [`Self::WORDS`], any case.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "fifo" => Some(Self::Fifo),
+            "0" | "off" | "immediate" => Some(Self::Off),
+            "mailbox" => Some(Self::Mailbox),
+            _ => None,
+        }
+    }
+
+    /// `FLINT_VSYNC`, the flag's alias: `None` unset (or a value it
+    /// refuses, which it says once).
+    pub fn from_env() -> Option<Self> {
+        flint_core::env::VSYNC.choice().and_then(Self::parse)
+    }
+
+    /// The mode the swapchain is configured with.
+    pub fn present_mode(self) -> wgpu::PresentMode {
+        match self {
+            Self::Fifo => wgpu::PresentMode::AutoVsync,
+            Self::Off => wgpu::PresentMode::AutoNoVsync,
+            Self::Mailbox => wgpu::PresentMode::Mailbox,
+        }
+    }
+}
+
+/// What a window's swapchain is configured with (#1149): the present mode
+/// and how many frames the CPU may queue ahead of the display. A host
+/// passes it to [`RenderContext::with_present`]; [`RenderContext::new`]
+/// takes [`PresentOptions::from_env`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentOptions {
+    pub vsync: Vsync,
+    /// 1 to 3 (clamped).
+    pub frame_latency: u32,
+    /// HDR output (#1356): `--hdr-output`, else `FLINT_HDR_OUTPUT`, else off.
+    pub hdr: crate::hdr_output::HdrWish,
+}
+
+impl PresentOptions {
+    /// The frame latency with nothing asked: 2.
+    pub const DEFAULT_FRAME_LATENCY: u32 = 2;
+    /// The most frames the CPU may queue ahead (and the fewest is 1).
+    pub const MAX_FRAME_LATENCY: u32 = 3;
+
+    /// A flag's values over their aliases (`FLINT_VSYNC`,
+    /// `FLINT_FRAME_LATENCY`), over the defaults: a flag wins.
+    pub fn resolve(vsync: Option<Vsync>, frame_latency: Option<u32>) -> Self {
+        Self {
+            vsync: vsync.or_else(Vsync::from_env).unwrap_or_default(),
+            frame_latency: frame_latency
+                .or_else(|| flint_core::env::FRAME_LATENCY.u32())
+                .unwrap_or(Self::DEFAULT_FRAME_LATENCY)
+                .clamp(1, Self::MAX_FRAME_LATENCY),
+            hdr: crate::hdr_output::HdrWish::Off,
+        }
+    }
+
+    /// The same with HDR output's flag over `FLINT_HDR_OUTPUT` (#1356):
+    /// the player's windows. Every other window is SDR.
+    pub fn with_hdr(self, hdr: Option<crate::hdr_output::HdrWish>) -> Self {
+        Self {
+            hdr: hdr
+                .or_else(crate::hdr_output::HdrWish::from_env)
+                .unwrap_or_default(),
+            ..self
+        }
+    }
+
+    /// The environment's choice alone, for a host with no flags.
+    pub fn from_env() -> Self {
+        Self::resolve(None, None)
+    }
+}
+
+impl Default for PresentOptions {
+    /// Vsync and a frame latency of 2, whatever the environment says.
+    fn default() -> Self {
+        Self {
+            vsync: Vsync::Fifo,
+            frame_latency: Self::DEFAULT_FRAME_LATENCY,
+            hdr: crate::hdr_output::HdrWish::Off,
+        }
+    }
+}
+
 impl RenderContext {
-    /// Create a new render context for a window
+    /// Create a new render context for a window, presenting as the
+    /// environment says ([`PresentOptions::from_env`]): the editors' and
+    /// tools' windows, which take no present flags.
     pub async fn new(window: Arc<Window>) -> Result<Self, RenderError> {
+        Self::with_present(window, PresentOptions::from_env()).await
+    }
+
+    /// Create a new render context for a window presenting with `present`
+    /// (`flint play --vsync`, `--frame-latency`).
+    pub async fn with_present(
+        window: Arc<Window>,
+        present: PresentOptions,
+    ) -> Result<Self, RenderError> {
         let size = window.inner_size();
 
         let instance = crate::gpu_select::instance();
@@ -123,6 +246,29 @@ impl RenderContext {
             .find(|f| f.is_srgb())
             .copied()
             .unwrap_or(surface_caps.formats[0]);
+        // HDR output (#1356): asked for, the display's report and what the
+        // surface takes decide. Not asked, nothing is read and the swapchain
+        // below is the one it always was.
+        let output = if present.hdr == crate::hdr_output::HdrWish::Off {
+            crate::hdr_output::choose_output(
+                present.hdr,
+                &[],
+                &wgpu::DisplayHdrInfo::default(),
+                surface_format,
+            )
+        } else {
+            let info = surface.display_hdr_info(&adapter);
+            tracing::info!("display HDR info: {info:?}");
+            crate::hdr_output::choose_output(
+                present.hdr,
+                &surface_caps.format_capabilities,
+                &info,
+                surface_format,
+            )
+        };
+        if present.hdr != crate::hdr_output::HdrWish::Off {
+            tracing::info!("surface output: {}", output.summary());
+        }
         // Without an sRGB surface (WebGPU canvases), draw through an sRGB
         // view of the plain one, so the encode happens on write exactly as
         // it does on the desktop. Without it the web frame came out darker
@@ -132,27 +278,25 @@ impl RenderContext {
         // Ask for COPY_SRC on the swapchain when the surface allows it so the
         // player can screenshot the presented frame (HUD included). Some
         // backends (notably GL/Android) only permit RENDER_ATTACHMENT.
-        let surface_copyable = surface_caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        // An HDR swapchain is no 8-bit image, which is what screenshots and
+        // captures read: they're off while the window presents HDR.
+        let surface_copyable =
+            surface_caps.usages.contains(wgpu::TextureUsages::COPY_SRC) && output.hdr.is_none();
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         if surface_copyable {
             usage |= wgpu::TextureUsages::COPY_SRC;
+        } else if output.hdr.is_some() {
+            tracing::info!(
+                "HDR output: --screenshot and frame captures read 8-bit frames and are off"
+            );
         } else {
             tracing::warn!(
                 "surface does not support COPY_SRC; --screenshot is unavailable on this adapter"
             );
         }
 
-        // FLINT_VSYNC picks the present mode: unset/"1" = vsync (Fifo),
-        // "0"/"off"/"immediate" = unlocked (real frame times for headless
-        // perf runs), "mailbox" = uncapped rendering with the newest frame
-        // shown at each refresh (no tearing, no Fifo stall). On this Optimus
-        // laptop Fifo has been seen pacing at ~7 Hz against a virtual
-        // display; mailbox sidesteps it.
-        let present_mode = match flint_core::env::VSYNC.choice() {
-            Some("0" | "off" | "immediate") => wgpu::PresentMode::AutoNoVsync,
-            Some("mailbox") => wgpu::PresentMode::Mailbox,
-            _ => wgpu::PresentMode::AutoVsync,
-        };
+        // The host's choice (`--vsync`, else `FLINT_VSYNC`; see `Vsync`)
+        let present_mode = present.vsync.present_mode();
         tracing::info!(
             "surface present modes: {:?}; using {:?}",
             surface_caps.present_modes,
@@ -161,24 +305,30 @@ impl RenderContext {
 
         let config = wgpu::SurfaceConfiguration {
             usage,
-            format: surface_format,
+            // The SDR choice is `surface_format` with `Auto`, as before
+            format: output.format,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode,
-            // sRGB, as every wgpu before 30 chose (#945)
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            // sRGB, as every wgpu before 30 chose (#945), unless HDR (#1356)
+            color_space: output.color_space,
             alpha_mode: surface_caps.alpha_modes[0],
             // A non-sRGB view of the swapchain for the HUD pass: egui expects to
             // write sRGB-encoded values itself, so blending a translucent panel
             // against the scene happens in display space, not linear space.
-            view_formats: if surface_format.remove_srgb_suffix() != surface_format {
+            // An HDR swapchain is only the output pass's target.
+            view_formats: if output.hdr.is_some() {
+                vec![]
+            } else if surface_format.remove_srgb_suffix() != surface_format {
                 vec![surface_format.remove_srgb_suffix()]
             } else if view_format != surface_format {
                 vec![view_format]
             } else {
                 vec![]
             },
-            desired_maximum_frame_latency: frame_latency(),
+            desired_maximum_frame_latency: present
+                .frame_latency
+                .clamp(1, PresentOptions::MAX_FRAME_LATENCY),
         };
         tracing::info!(
             "surface frame latency: {}",
@@ -187,6 +337,25 @@ impl RenderContext {
         surface.configure(&device, &config);
 
         let (depth_texture, depth_view) = create_depth_texture(&device, &config);
+
+        // HDR: the scene draws into the float stage and the HUD into the
+        // overlay; the output pass makes the swapchain image of them
+        let hdr = output.hdr.map(|spec| {
+            crate::hdr_output::HdrOutput::new(
+                &device,
+                &queue,
+                spec,
+                output.format,
+                (config.width, config.height),
+            )
+        });
+        let (view_format, hud_format) = match hdr {
+            Some(_) => (
+                crate::hdr_output::STAGE_FORMAT,
+                crate::hdr_output::OVERLAY_FORMAT,
+            ),
+            None => (view_format, surface_format.remove_srgb_suffix()),
+        };
 
         Ok(Self {
             surface,
@@ -199,19 +368,60 @@ impl RenderContext {
             instance,
             adapter,
             surface_copyable,
-            hud_format: surface_format.remove_srgb_suffix(),
+            hud_format,
             view_format,
             supported_present_modes: surface_caps.present_modes.clone(),
+            output,
+            hdr,
         })
     }
 
     /// The view of a swapchain texture that scene passes draw into, in
-    /// [`Self::view_format`].
+    /// [`Self::view_format`]: while the window presents HDR, the stage's
+    /// (#1356), which [`Self::finish_frame`] makes the swapchain image of.
     pub fn frame_view(&self, texture: &wgpu::Texture) -> wgpu::TextureView {
+        if let Some(hdr) = &self.hdr {
+            return hdr.stage_view().clone();
+        }
         texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.view_format),
             ..Default::default()
         })
+    }
+
+    /// The texture [`Self::frame_view`] views: the swapchain's, or the HDR
+    /// stage (#1356). What a pass after the scene reads the frame from.
+    pub fn frame_texture<'a>(&'a self, texture: &'a wgpu::Texture) -> &'a wgpu::Texture {
+        match &self.hdr {
+            Some(hdr) => hdr.stage(),
+            None => texture,
+        }
+    }
+
+    /// A plain view's format of [`Self::frame_texture`], for a pass that
+    /// copies the frame (the split view's): the HUD's on the sRGB
+    /// swapchain, the stage's own while presenting HDR.
+    pub fn frame_copy_format(&self) -> wgpu::TextureFormat {
+        match &self.hdr {
+            Some(_) => crate::hdr_output::STAGE_FORMAT,
+            None => self.hud_format,
+        }
+    }
+
+    /// The frame drawn, before it is shown (#1356): while presenting HDR,
+    /// the output pass lays the HUD over the stage and encodes it into the
+    /// swapchain image. Nothing on the sRGB swapchain.
+    pub fn finish_frame(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
+        if let Some(hdr) = &self.hdr {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            hdr.encode(encoder, &view);
+        }
+    }
+
+    /// The composite's HDR tone curve while presenting HDR, for
+    /// [`SceneRenderer::set_hdr_tone`](crate::SceneRenderer::set_hdr_tone).
+    pub fn hdr_tone(&self) -> Option<crate::HdrTone> {
+        self.hdr.as_ref().map(|h| h.spec.tone)
     }
 
     /// The view of a swapchain texture that an egui pass draws into, in
@@ -223,6 +433,10 @@ impl RenderContext {
     /// the style-error card read lighter in the scene viewer than in the
     /// player). Build the egui renderer for `hud_format` too.
     pub fn hud_view(&self, texture: &wgpu::Texture) -> wgpu::TextureView {
+        // Presenting HDR, the HUD goes to the overlay (#1356)
+        if let Some(hdr) = &self.hdr {
+            return hdr.overlay_view().clone();
+        }
         texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.hud_format),
             ..Default::default()
@@ -235,6 +449,12 @@ impl RenderContext {
     /// created with `COPY_SRC` and be in the surface format; Bgra formats are
     /// swizzled to RGBA on the way out. Mirrors `HeadlessContext::read_pixels`.
     pub fn read_surface_rgba(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, RenderError> {
+        if self.hdr.is_some() {
+            return Err(RenderError::BufferReadFailed(
+                "the window presents HDR (--hdr-output), and a screenshot reads an 8-bit frame"
+                    .into(),
+            ));
+        }
         if !self.surface_copyable {
             return Err(RenderError::BufferReadFailed(
                 "surface was not configured with COPY_SRC".into(),
@@ -247,7 +467,7 @@ impl RenderContext {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
 
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let staging = self.device.create_buffer_counted(&wgpu::BufferDescriptor {
             label: Some("Surface Readback Buffer"),
             size: (padded_bytes_per_row * height) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -341,6 +561,9 @@ impl RenderContext {
         surface.configure(&self.device, &self.config);
 
         let (depth_texture, depth_view) = create_depth_texture(&self.device, &self.config);
+        if let Some(hdr) = &mut self.hdr {
+            hdr.resize(&self.device, self.config.width, self.config.height);
+        }
 
         self.surface = surface;
         self.size = size;
@@ -366,6 +589,9 @@ impl RenderContext {
             let (depth_texture, depth_view) = create_depth_texture(&self.device, &self.config);
             self.depth_texture = depth_texture;
             self.depth_view = depth_view;
+            if let Some(hdr) = &mut self.hdr {
+                hdr.resize(&self.device, new_size.width, new_size.height);
+            }
         }
     }
 
@@ -398,12 +624,6 @@ impl RenderContext {
     }
 }
 
-/// Frames the CPU may queue ahead of the display. `FLINT_FRAME_LATENCY`
-/// overrides the default of 2 (1 to 3).
-fn frame_latency() -> u32 {
-    flint_core::env::FRAME_LATENCY.u32().unwrap_or(2)
-}
-
 fn create_depth_texture(
     device: &wgpu::Device,
     config: &wgpu::SurfaceConfiguration,
@@ -428,7 +648,7 @@ fn create_depth_texture(
         view_formats: &[],
     };
 
-    let texture = device.create_texture(&desc);
+    let texture = device.create_texture_counted(&desc);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
     (texture, view)
@@ -436,7 +656,39 @@ fn create_depth_texture(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_present_mode;
+    use super::{resolve_present_mode, PresentOptions, Vsync};
+
+    #[test]
+    fn vsync_takes_every_word_flint_vsync_does() {
+        assert_eq!(Vsync::WORDS, flint_core::env::VSYNC_WORDS);
+        for word in Vsync::WORDS {
+            assert!(Vsync::parse(word).is_some(), "{word}");
+            assert!(flint_core::env::VSYNC.parse(word).is_ok(), "{word}");
+        }
+        assert_eq!(Vsync::parse("Mailbox"), Some(Vsync::Mailbox));
+        assert_eq!(Vsync::parse("immediate"), Some(Vsync::Off));
+        assert_eq!(Vsync::parse("ON"), Some(Vsync::Fifo));
+        assert_eq!(Vsync::parse("fasle"), None);
+        use wgpu::PresentMode as P;
+        assert_eq!(Vsync::Fifo.present_mode(), P::AutoVsync);
+        assert_eq!(Vsync::Off.present_mode(), P::AutoNoVsync);
+        assert_eq!(Vsync::Mailbox.present_mode(), P::Mailbox);
+    }
+
+    /// A flag wins over its alias, which wins over the default. The test
+    /// asks nothing of the environment it can't assume: with FLINT_VSYNC or
+    /// FLINT_FRAME_LATENCY set in the shell only the flag rows are checked.
+    #[test]
+    fn a_flag_wins_over_the_environment() {
+        let both = PresentOptions::resolve(Some(Vsync::Mailbox), Some(1));
+        assert_eq!(both.vsync, Vsync::Mailbox);
+        assert_eq!(both.frame_latency, 1);
+        assert_eq!(PresentOptions::resolve(None, Some(9)).frame_latency, 3);
+        assert_eq!(PresentOptions::resolve(None, Some(0)).frame_latency, 1);
+        if !flint_core::env::VSYNC.is_set() && !flint_core::env::FRAME_LATENCY.is_set() {
+            assert_eq!(PresentOptions::from_env(), PresentOptions::default());
+        }
+    }
     use wgpu::PresentMode as P;
 
     #[test]

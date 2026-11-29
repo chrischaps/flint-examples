@@ -1,12 +1,13 @@
 //! Render pipeline setup
 
+use crate::gpu_counts::CountedDevice;
 use crate::primitives::Vertex;
 use crate::TrustedShader;
 
 use bytemuck::{Pod, Zeroable};
 
 /// Additive blending: src*SrcAlpha + dst*One.
-pub(crate) const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
+pub const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::SrcAlpha,
         dst_factor: wgpu::BlendFactor::One,
@@ -22,7 +23,7 @@ pub(crate) const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
 /// Lighten blending: the brighter of src and dst, channel by channel, for a
 /// fragment that has already multiplied its colour by its alpha. Nothing drawn
 /// with it can darken what's behind it.
-pub(crate) const LIGHTEN_BLEND: wgpu::BlendState = wgpu::BlendState {
+pub const LIGHTEN_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::One,
@@ -36,7 +37,7 @@ pub(crate) const LIGHTEN_BLEND: wgpu::BlendState = wgpu::BlendState {
 };
 
 /// Multiply blending: src*DstColor + dst*OneMinusSrcAlpha.
-pub(crate) const MULTIPLY_BLEND: wgpu::BlendState = wgpu::BlendState {
+pub const MULTIPLY_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::Dst,
         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
@@ -48,6 +49,10 @@ pub(crate) const MULTIPLY_BLEND: wgpu::BlendState = wgpu::BlendState {
         operation: wgpu::BlendOperation::Add,
     },
 };
+
+/// Maximum bone count per skeleton: the size of a bone buffer, in matrices
+/// (the core's bone layout, `SceneLayouts::bone_bind_group_layout`).
+pub const MAX_BONES: usize = 256;
 
 /// Blend mode for transparent materials
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,7 +305,9 @@ pub struct PointLight {
     /// light, ADR 0056); 0 = punctual → verbatim legacy shading. Grew the
     /// struct 32 → 48 B — `lights.wgsl` declares it for every shader (#738).
     pub source_radius: f32,
-    pub _pad0: f32,
+    /// 1.0 on the point light whose cube shadow map is drawn (#1112): the
+    /// former `_pad0`, as the spot's mark is its old `_pad1`.
+    pub shadow: f32,
     pub _pad1: f32,
     pub _pad2: f32,
 }
@@ -313,7 +320,7 @@ impl Default for PointLight {
             color: [1.0, 1.0, 1.0],
             intensity: 0.0,
             source_radius: 0.0,
-            _pad0: 0.0,
+            shadow: 0.0,
             _pad1: 0.0,
             _pad2: 0.0,
         }
@@ -440,6 +447,11 @@ pub struct SceneLayouts {
     pub transform_bind_group_layout: wgpu::BindGroupLayout,
     pub material_bind_group_layout: wgpu::BindGroupLayout,
     pub light_bind_group_layout: wgpu::BindGroupLayout,
+    /// Group 3 of a skinned mesh: its bones, a read-only storage buffer the
+    /// vertex stage reads (`skinning.wgsl`'s `bone_matrices`). Every pass's
+    /// skinned stage binds it, so it is the core's (ADR 0141 section 4); the
+    /// skinned pipelines themselves are the rig package's (#1744).
+    pub bone_bind_group_layout: wgpu::BindGroupLayout,
     /// The sampler every PBR material's textures share, bound in the light
     /// group (binding 4) rather than in each material's: linear, with linear
     /// mips, repeating, as `TextureCache` made every texture's own.
@@ -601,10 +613,26 @@ impl SceneLayouts {
             anisotropy_clamp: 8,
             ..Default::default()
         });
+        // Bind group 3: Bone matrices storage buffer (vertex shader only)
+        let bone_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+                label: Some("Bone Bind Group Layout"),
+            });
         Self {
             transform_bind_group_layout,
             material_bind_group_layout,
             light_bind_group_layout,
+            bone_bind_group_layout,
             material_sampler,
         }
     }
@@ -652,7 +680,7 @@ impl RenderPipeline {
         });
 
         let make_opaque = |label: &str, cull_mode: Option<wgpu::Face>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_counted(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -700,54 +728,55 @@ impl RenderPipeline {
         let pipeline_double_sided = make_opaque("PBR Render Pipeline (double-sided)", None);
 
         // Line pipeline for wireframes and grid
-        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Line Render Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(Vertex::desc())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: None,
-        });
+        let line_pipeline =
+            device.create_render_pipeline_counted(&wgpu::RenderPipelineDescriptor {
+                label: Some("Line Render Pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(Vertex::desc())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::LineList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..Default::default()
+                },
+                multiview_mask: None,
+                cache: None,
+            });
 
         // Overlay line pipeline: lines over solid geometry, LessEqual and no
         // depth bias. WebGPU and wgpu 29+ reject a bias on line topologies,
         // and Vulkan never applied one to lines (#944).
         let overlay_line_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_counted(&wgpu::RenderPipelineDescriptor {
                 label: Some("Overlay Line Pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -792,7 +821,7 @@ impl RenderPipeline {
 
         // Skeleton line pipeline: as the overlay's, unbiased (#944)
         let skeleton_line_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_counted(&wgpu::RenderPipelineDescriptor {
                 label: Some("Skeleton Line Pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -841,7 +870,7 @@ impl RenderPipeline {
         // faces in index order, which shows as triangular patches on a translucent
         // sphere. Two passes make every convex translucent object order-independent.
         let make_transparent_alpha = |label: &str, cull_mode: Option<wgpu::Face>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_counted(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -895,7 +924,7 @@ impl RenderPipeline {
 
         // Transparent additive pipeline: src*SrcAlpha + dst*One
         let transparent_additive_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_counted(&wgpu::RenderPipelineDescriptor {
                 label: Some("Transparent Additive Pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -940,7 +969,7 @@ impl RenderPipeline {
 
         // Transparent multiply pipeline: src*DstColor + dst*OneMinusSrcAlpha
         let transparent_multiply_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_counted(&wgpu::RenderPipelineDescriptor {
                 label: Some("Transparent Multiply Pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {

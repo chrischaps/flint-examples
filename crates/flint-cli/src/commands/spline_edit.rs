@@ -1,8 +1,8 @@
 //! Track editor — loads a scene with spline data and launches the interactive editor.
 
+use super::common_args::load_scene;
 use anyhow::{Context, Result};
-use flint_core::toml_util::toml_f32;
-use flint_scene::load_scene;
+use flint_geometry::spline_file::SplineFile;
 use flint_viewer::spline_editor::{ControlPoint, SplineEditorConfig};
 use std::path::Path;
 
@@ -34,13 +34,11 @@ pub fn editor(
         super::common_args::load_schemas(Some(&args.scene), &args.schemas)?;
     super::common_args::warn_dropped_schemas(&schema_dirs);
     if schema_dirs.dirs.is_empty() {
-        eprintln!("Warning: No schemas directories found");
+        tracing::warn!(target: "viewer", "No schemas directories found");
     }
 
-    // Load scene
-    let (world, scene_file) = load_scene(&args.scene, &registry).context("Failed to load scene")?;
-    crate::output::say!("Loaded scene: {}", scene_file.scene.name);
-    crate::output::say!("Entities: {}", world.entity_count());
+    // Load scene; the viewer says its load summary once it is up (#1164)
+    let (world, _) = load_scene(&args.scene, &registry)?;
 
     // Find the first entity with a `spline` component
     let scene_dir = Path::new(&args.scene)
@@ -65,7 +63,12 @@ pub fn editor(
                 spline_file_path = Some(full_path.to_string_lossy().to_string());
                 // Try to get a name from the entity
                 spline_name = entity.name.clone();
-                crate::output::say!("Found spline: {} -> {}", entity.name, full_path.display());
+                tracing::info!(
+                    target: "viewer",
+                    "Found spline: {} -> {}",
+                    entity.name,
+                    full_path.display()
+                );
                 break;
             } else {
                 tracing::warn!("Spline file not found: {}", full_path.display());
@@ -76,71 +79,34 @@ pub fn editor(
     let spline_path =
         spline_file_path.context("No entity with a `spline` component found in the scene")?;
 
-    // Parse control points from the spline TOML file
-    let content = std::fs::read_to_string(&spline_path)
-        .with_context(|| format!("Failed to read spline file: {}", spline_path))?;
-    let value: toml::Value =
-        toml::from_str(&content).with_context(|| "Failed to parse spline TOML")?;
+    // The file as the renderer reads it (#1441): the points with their
+    // gaps and attributes, which the track is swept along while edited, so
+    // the editor's path and the drawn one are one reading
+    let file = SplineFile::read(Path::new(&spline_path)).map_err(anyhow::Error::msg)?;
+    // `[spline] name`, which only the editor's save keeps
+    let name = std::fs::read_to_string(&spline_path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|v| v.get("spline")?.get("name")?.as_str().map(String::from))
+        .unwrap_or_else(|| spline_name.clone());
 
-    let spline_section = value
-        .get("spline")
-        .context("Missing [spline] section in spline file")?;
-    let closed = spline_section
-        .get("closed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let name = spline_section
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&spline_name)
-        .to_string();
-
-    let spacing = value
-        .get("sampling")
-        .and_then(|s| s.get("spacing"))
-        .and_then(toml_f32)
-        .unwrap_or(2.0);
-
-    let points_arr = value
-        .get("control_points")
-        .and_then(|v| v.as_array())
-        .context("Missing [[control_points]] in spline file")?;
-
-    let mut control_points = Vec::new();
-    for pt in points_arr {
-        let pos = pt
-            .get("position")
-            .and_then(|v| v.as_array())
-            .context("Control point missing position")?;
-        if pos.len() < 3 {
-            continue;
-        }
-        let x = toml_f32(&pos[0]).unwrap_or(0.0);
-        let y = toml_f32(&pos[1]).unwrap_or(0.0);
-        let z = toml_f32(&pos[2]).unwrap_or(0.0);
-        let twist = pt.get("twist").and_then(toml_f32).unwrap_or(0.0);
-
-        control_points.push(ControlPoint {
-            position: [x, y, z],
-            twist,
-        });
-    }
-
-    crate::output::say!(
-        "Loaded {} control points from {} (closed={}, spacing={:.1})",
-        control_points.len(),
+    tracing::info!(
+        target: "viewer",
+        "Loaded {} control points from {} (closed={}, spacing={})",
+        file.control_points.len(),
         spline_path,
-        closed,
-        spacing
+        file.closed,
+        file.spacing
     );
 
     // Build editor config
     let editor_config = SplineEditorConfig {
-        control_points,
-        closed,
-        spacing,
+        control_points: ControlPoint::of_file(&file),
+        closed: file.closed,
+        spacing: file.spacing,
         name,
         file_path: spline_path,
+        entity: spline_name,
     };
 
     // Launch viewer in editor mode with file watching enabled

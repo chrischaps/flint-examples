@@ -185,7 +185,7 @@ args = ["--no-grid", "--style", "ascii:scope=entities,normalize=1,exposure=0.5"]
 
 # --- ASCII in motion: the shimmer gate (#478) -------------------------------
 #
-# Sequence cases: no golden, a budget. Each draws 60 frames of the
+# Sequence cases: no golden, a budget. Each draws 30 frames of the
 # ascii_motion clearing on one renderer under the #277 bench's slow orbit
 # and counts, from the style's own grid, the glyphs that flip and the ones
 # that flip back (A-B-A reversals, which is what shimmer is). It fails when
@@ -201,29 +201,21 @@ args = ["--no-grid", "--style", "ascii:scope=entities,normalize=1,exposure=0.5"]
 #   edges, temporal = off  18.8            76.7
 #
 # So a history that stops holding fails both cases on reversals and flips.
+#
+# 30 frames, not 60 (#961): a frame is about 1.3 s on CI's WARP, so the two
+# cases were 160 s of the job. The means a frame don't depend on the count
+# (RTX 4070, Vulkan, 2026-11-20; at 20 / 30 / 60 frames):
+#
+#                      reversals/frame       flips/frame
+#   tone, history on    0.00 0.00 0.00      6.1  7.9  9.4
+#   tone, hysteresis 0  2.39 2.32 2.21     23.6 24.2 24.1
+#   edges, history on   0.17 0.18 0.12     13.1 15.3 17.6
+#   edges, hysteresis 0 3.11 3.46 3.50     38.2 39.8 40.5
+#
+# WARP at 60 (CI, the first run that read them): tone 0.00 / 9.4, edges
+# 0.09 / 17.5, the RTX's numbers.
 # A budget is a deliberate number: raise one only with the reason, and the
 # new measurement, here.
-
-# The tone glyphs alone (#277): the history removes their shimmer completely
-[[case]]
-name = "ascii-motion-tone"
-scene = "tests/fixtures/scenes/ascii_motion.scene.toml"
-args = ["--no-grid", "--style", "ascii:edges=0"]
-frames = 60
-orbit = 6.8755
-max_reversals = 0.5
-max_flips = 15.0
-
-# With the edge glyphs, which keep a history of their own since #477
-# (38.2 reversals a frame before it, at 1280x720)
-[[case]]
-name = "ascii-motion-edges"
-scene = "tests/fixtures/scenes/ascii_motion.scene.toml"
-args = ["--no-grid"]
-frames = 60
-orbit = 6.8755
-max_reversals = 1.0
-max_flips = 30.0
 
 # --- per-entity ASCII -----------------------------------------------------
 
@@ -323,13 +315,6 @@ name = "ascii-style-object"
 scene = "tests/fixtures/scenes/stylize_props_ascii.scene.toml"
 args = ["--no-grid", "--style", "ascii:scope=entities,grid=object"]
 
-# Whole-cell silhouettes (#338): every edge cell of the glyph props is drawn
-# whole or shows the scene, on the screen grid and on object grids
-[[case]]
-name = "ascii-silhouette-cell"
-scene = "tests/fixtures/scenes/ascii_entities.scene.toml"
-args = ["--no-grid", "--style", "ascii:silhouette=cell"]
-
 [[case]]
 name = "ascii-silhouette-cell-object"
 scene = "tests/fixtures/scenes/stylize_props_ascii.scene.toml"
@@ -394,52 +379,6 @@ name = "ascii-tear-calm"
 scene = "tests/fixtures/scenes/stylize_props_tear.scene.toml"
 args = ["--no-grid", "--set", "post.tear=0", "--style", "matrix:blend_source=tear"]
 matches = ["--no-grid", "--style", "ascii:off"]
-
-# The veil (#290): a glyph stone behind a campfire and a glyph crate behind
-# glass. The fire stays fire and the glass fades the crate's glyphs by its
-# coverage; before #290 both were glyphized as the entity behind them
-#
-# The fire's alpha emitters and the blaze share an origin, so they tie on
-# view distance and draw in entity order, which is name order since #688.
-# Before it the ids followed HashMap spawn order and this case drew one of
-# two images run to run (#858: 7 and 3 of ten runs; one hash in ten since).
-# tests/particle_tie_order.rs holds the tie and its order
-[[case]]
-name = "style-veil"
-scene = "tests/fixtures/scenes/style_veil.scene.toml"
-args = ["--no-grid", "--particle-time", "2"]
-
-# Echoes veil too (#737): a living oak's echoes hang in front of a glyph
-# stone. They stay leaves, fading the glyphs behind them by their alpha;
-# before #737 the veil walked no echo, and the stone's glyphs and inked
-# edges were drawn through them
-[[case]]
-name = "style-veil-echo"
-scene = "tests/fixtures/scenes/style_veil_echo.scene.toml"
-args = ["--no-grid", "--time", "2"]
-
-# Billboards need no veil (#737): their alpha cuts them out and what's
-# kept writes depth, so the mask's own depth test leaves the two wisps out
-# of the stone behind them. #1011 masks a styled billboard; this one must
-# stay byte for byte
-[[case]]
-name = "style-veil-billboard"
-scene = "tests/fixtures/scenes/style_veil_billboard.scene.toml"
-args = ["--no-grid"]
-
-# A woozy mesh's mask (#737): shallow wooze moves a slab's and a skinned
-# figure's vertices, and the mask moves them the same way, so each id
-# fills what the scene drew (at rest pose it had holes and spill); the
-# still slab behind them is masked as before. At 4x too, its own stages
-[[case]]
-name = "style-mask-wooze"
-scene = "tests/fixtures/scenes/style_mask_wooze.scene.toml"
-args = ["--no-grid", "--time", "2", "--debug-mode", "style"]
-
-[[case]]
-name = "style-mask-wooze-msaa4"
-scene = "tests/fixtures/scenes/style_mask_wooze.scene.toml"
-args = ["--no-grid", "--time", "2", "--debug-mode", "style", "--msaa", "4"]
 
 # --- pencil sketch (#273) ---------------------------------------------------
 #
@@ -612,6 +551,28 @@ scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
 args = ["--no-grid", "--style", "pencil:reveal=0,reveal_shape=wipe"]
 matches = ["--no-grid"]
 
+# Inverted (#1180): the style holds the frame outside the region and the
+# plain picture shows inside it, so an iris at 0.3 is the rendered clearing
+# in a circle with glyphs round it and the inked rim between. Inverted, the
+# ends swap: reveal 0 is whole-frame ASCII and reveal 1 the live frame,
+# byte for byte
+[[case]]
+name = "ascii-reveal-iris-invert"
+scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
+args = ["--no-grid", "--style", "ascii:reveal=0.3,reveal_shape=iris,reveal_invert=true,reveal_edge=3"]
+
+[[case]]
+name = "ascii-reveal-invert-zero"
+scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
+args = ["--no-grid", "--style", "ascii:reveal=0,reveal_shape=iris,reveal_invert=true"]
+matches = ["--no-grid", "--style", "ascii"]
+
+[[case]]
+name = "ascii-reveal-invert-one"
+scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
+args = ["--no-grid", "--style", "ascii:reveal=1,reveal_shape=iris,reveal_invert=true"]
+matches = ["--no-grid"]
+
 # Drawn on (#879): under transition = "draw" a blend is a front, not a
 # mix. Half-way, the whole frame has about half of each outline, the
 # hatching a stroke at a time behind it and the paper's wash just begun,
@@ -654,28 +615,6 @@ args = ["--no-grid", "--style", "contour:width=1.5"]
 name = "contour-over-kuwahara"
 scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
 args = ["--no-grid", "--style", "kuwahara:radius=4", "--style", "contour:width=1.5"]
-
-# The old flags (hidden since #708, gone in the next release) are its
-# table's keys, as --set and --style are a post key's and a style's
-[[case]]
-name = "contour-flags-are-its-table"
-scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
-args = ["--no-grid", "--contour-width", "1.5", "--contour-color", "0.2,0.05,0.02"]
-matches = ["--no-grid", "--style", "contour:width=1.5,color=0.2/0.05/0.02"]
-
-# #708: the old post flags are --set, pixel for pixel
-[[case]]
-name = "post-flags-are-set"
-scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
-args = ["--no-grid", "--exposure", "1.4", "--fog-density", "0.05", "--grade-gain", "1.04,1,0.94", "--ssao-intensity", "0"]
-matches = ["--no-grid", "--set", "post.exposure=1.4", "--set", "post.fog_density=0.05", "--set", "post.fog_enabled=true", "--set", "post.grade_gain=1.04,1,0.94", "--set", "post.ssao_intensity=0", "--set", "post.ssao_enabled=false"]
-
-# #708: the old ASCII flags are --style and --set
-[[case]]
-name = "ascii-flags-are-style-and-set"
-scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
-args = ["--no-grid", "--ascii-scope", "screen", "--ascii-palette", "phosphor", "--ascii-cell", "12"]
-matches = ["--no-grid", "--style", "ascii:scope=screen,palette=phosphor,color=palette", "--set", "ascii.cell=12"]
 
 [[case]]
 name = "contour-blend-zero"
@@ -721,22 +660,6 @@ scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
 args = ["--no-grid", "--style", "kuwahara:radius=4", "--style", "watercolor:layers=3"]
 tolerance = { level = 8, share = 0.005, mean = 0.3 }
 
-# Per entity, as authored: a static mesh, a skinned one (by style_mask), two
-# variants of their own, an inherited one and an opt-out, the meadow and
-# grass left as they are
-[[case]]
-name = "watercolor-entities"
-scene = "tests/fixtures/scenes/watercolor.scene.toml"
-args = ["--no-grid"]
-tolerance = { level = 8, share = 0.005, mean = 0.3 }
-
-# Three props on three paper images in one frame (#547)
-[[case]]
-name = "watercolor-papers"
-scene = "tests/fixtures/scenes/watercolor_papers.scene.toml"
-args = ["--no-grid"]
-tolerance = { level = 8, share = 0.005, mean = 0.3 }
-
 # --- user-authored styles (#274, #417) ---------------------------------------
 #
 # Styles a game writes (tests/fixtures/scenes/styles/*.shader.toml + WGSL), loaded at run time
@@ -745,32 +668,9 @@ tolerance = { level = 8, share = 0.005, mean = 0.3 }
 # function: the prelude's sRGB round trip at the display stage (each reads a
 # display colour and returns one), the `params` layout, and the depth and
 # mask bindings. All three draw over the scene as authored, hologram on.
-
-# Hologram on the barrel and YBot, as the scene authors it: the mask
-# binding and `flint_style_blend`. The two props are about a twentieth of
-# the frame, so the share is a quarter of the glyph styles': with the
-# params uploaded one slot off, the hologram's own pixels move by up to
-# 181 levels yet only 1.25% of the frame passes 48, which 2% let through
-[[case]]
-name = "user-styles"
-scene = "tests/fixtures/scenes/user_styles.scene.toml"
-args = ["--no-grid"]
-tolerance = { share = 0.005 }
-
-# Risograph over the whole frame: halftone dots by `params.dot`, two inks
-# and the paper from nine more params, so a shifted layout moves the inks.
-# The YBot and barrel are hologram's, so risograph leaves them (#384)
-[[case]]
-name = "user-style-risograph"
-scene = "tests/fixtures/scenes/user_styles.scene.toml"
-args = ["--no-grid", "--style", "risograph"]
-
-# Contour map: lines of equal distance from `flint_view_depth`, the depth binding
-# (named `contour` until #599 gave the name to the built-in ink)
-[[case]]
-name = "user-style-contour-map"
-scene = "tests/fixtures/scenes/user_styles.scene.toml"
-args = ["--no-grid", "--style", "contour_map"]
+# Those over tests/fixtures/scenes/user_styles.scene.toml, whose meadow is a
+# grass_ground, are the grass package's list's since #1742
+# (packages/grass/goldens/grass.goldens.toml).
 
 # A style whose WGSL fails (tests/golden/fixtures/styles/broken.*) must draw
 # its input unchanged and say where it failed. The passthrough runs the
@@ -893,22 +793,6 @@ name = "look-rotoscope-light-entities-msaa4"
 scene = "tests/fixtures/scenes/stylize_props_pencil.scene.toml"
 args = ["--no-grid", "--msaa", "4", "--look", "rotoscope", "--style", "pencil:scope=entities,tone=light,brightness=0"]
 
-# A meadow under rotoscope (#883): grass at density 40 out to 70 m, every
-# blade a depth step against the ground behind it. clutter = 1 (the look's)
-# fades a line where the lines round it already cover most of a disc, near
-# and wide, so the meadow is a sheet with its near edge and its horizon
-# line, and the bench, barrel, crate and lantern keep their outlines
-[[case]]
-name = "look-rotoscope-meadow"
-scene = "tests/fixtures/scenes/pencil_meadow.scene.toml"
-args = ["--no-grid", "--look", "rotoscope"]
-
-# The same with clutter off: the band #883 was filed for, every blade inked
-# and merged into one black fill from the near edge to the horizon
-[[case]]
-name = "look-rotoscope-meadow-clutter-off"
-scene = "tests/fixtures/scenes/pencil_meadow.scene.toml"
-args = ["--no-grid", "--look", "rotoscope", "--style", "pencil:clutter=0"]
 # Nothing drawn reads as paper (#890): under a dark sky, tone = "light" (the
 # look's own) leaves the sky blank, as a traced drawing does, while the
 # YBot's shadow side is still hatched. Before #890 the sky kept the
@@ -955,68 +839,10 @@ args = ["--no-grid", "--look", "ascii_noir", "--sweep", "ascii.brightness=0,0.3"
 matches = ["--no-grid", "--look", "ascii_noir", "--sweep", "ascii.brightness=0,0.3",
            "--sweep", "ascii.contrast=1,2.2", "--sweep-crop", "220,130,240,135"]
 
-# Terrain and styled transparents in the mask (#310): ASCII hills cut
-# around smooth props, and a styled glass pane drawing what's behind it in
-# glyphs; then the mask itself
-[[case]]
-name = "style-terrain"
-scene = "tests/fixtures/scenes/style_terrain.scene.toml"
-args = ["--no-grid"]
-
-[[case]]
-name = "style-terrain-mask"
-scene = "tests/fixtures/scenes/style_terrain.scene.toml"
-args = ["--no-grid", "--debug-mode", "style"]
-
-# --- the editor's selection outline (#602) ---------------------------------
-#
-# Not a style, but it is drawn over the finished image, after every style,
-# so it lives with them. tests/fixtures/scenes/selection_outline.scene.toml holds one of each
-# kind of thing a person picks in `flint edit`; --select draws its outline.
-# An outline is a thin line, about 0.2% of the frame here, so these hold a
-# share of 0.05%, not the suite's 2%: losing a quarter of one fails, the
-# shading noise between adapters doesn't. No shadows: their edges are the
-# part of this bench likeliest to shade differently on another GPU.
-[[case]]
-name = "selection-static"
-scene = "tests/fixtures/scenes/selection_outline.scene.toml"
-args = ["--no-grid", "--no-shadows", "--select", "barrel"]
-tolerance = { level = 40, share = 0.0005, mean = 1.0 }
-
-[[case]]
-name = "selection-skinned"
-scene = "tests/fixtures/scenes/selection_outline.scene.toml"
-args = ["--no-grid", "--no-shadows", "--select", "ybot"]
-tolerance = { level = 40, share = 0.0005, mean = 1.0 }
-
-# A parent with no mesh of its own: its children are outlined as one
-[[case]]
-name = "selection-parent"
-scene = "tests/fixtures/scenes/selection_outline.scene.toml"
-args = ["--no-grid", "--no-shadows", "--select", "cart"]
-tolerance = { level = 40, share = 0.0005, mean = 1.0 }
-
-# A sprite follows its alpha cut-out; glass is outlined, not filled
-[[case]]
-name = "selection-billboard"
-scene = "tests/fixtures/scenes/selection_outline.scene.toml"
-args = ["--no-grid", "--no-shadows", "--select", "wisp"]
-tolerance = { level = 40, share = 0.0005, mean = 1.0 }
-
-[[case]]
-name = "selection-transparent"
-scene = "tests/fixtures/scenes/selection_outline.scene.toml"
-args = ["--no-grid", "--no-shadows", "--select", "glass"]
-tolerance = { level = 40, share = 0.0005, mean = 1.0 }
-
-# Selecting what draws nothing (a light) leaves the frame as it was, byte
-# for byte: the mask and outline passes do nothing without the selection's
-# draws, so an editor's frame with nothing outlined is the game's
-[[case]]
-name = "selection-nothing-drawn"
-scene = "tests/fixtures/scenes/selection_outline.scene.toml"
-args = ["--no-grid", "--no-shadows", "--select", "sun"]
-matches = ["--no-grid", "--no-shadows"]
+# The billboard cases and the editor's selection outline (#602, #737,
+# #1011) are the sprite package's list since #1665
+# (packages/sprite/goldens/sprite.goldens.toml): each bench draws a wisp
+# sprite, which a build without the package doesn't.
 
 # A tear with no scale given (#395): `tear_scale` defaults to 3 (#746 named
 # it), and a scale of 0 or less still draws as 3, so a partial tear tears in
@@ -1060,3 +886,23 @@ args = ["--no-grid", "--style", "underwater:depth=0.4,churn=0.3,daylight=1"]
 name = "reality-tron-iris"
 scene = "tests/fixtures/scenes/stylize_props_plain.scene.toml"
 args = ["--no-grid", "--style", "tron:blend_source=tear", "--set", "post.tear=0.45", "--set", "post.tear_iris=true"]
+
+# Tron on a ground plane at a grazing angle (#1181): 2 m above a 500 m tiled
+# plane, 5 degrees below the horizon. Its depth climbs steeply from pixel to
+# pixel there, which the first difference read as a silhouette everywhere:
+# main fills the ground from about 30 m out to the horizon with glow (the
+# horizon's rows read a mean luma of 193, against 49 now). The grid's lines
+# thin and fade toward the horizon instead of breaking into dashes, and the
+# crate keeps its outline
+[[case]]
+name = "reality-tron-ground"
+scene = "tests/fixtures/scenes/tron_ground.scene.toml"
+args = ["--no-grid", "--style", "tron"]
+
+# --- packages' cases ----------------------------------------------------------
+#
+# A case that reaches a package (a terrain, an emitter, a living prop, a
+# kart) is that package's, in packages/<name>/goldens/<name>.goldens.toml
+# with its golden and the scene only it loads (#1745): this list is the
+# kernel's, which a build with no package runs. `flint goldens` with no
+# manifest runs every list the build has.

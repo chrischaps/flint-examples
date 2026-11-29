@@ -2,7 +2,7 @@
 
 Status: M0 spike (#95), async startup (#99), the vfs (#97), platform shims
 (#100), sound (#101), game bundles (#98), first light (#102),
-[play.chaps.dev](#playchapsdev-103) (#103), [Flint Kart](#flint-kart-104)
+[play.chaps.dev](#playchapsdev-103) (#103; [its own repo](#the-site-leaves-the-engine-1813) since #1813), [Flint Kart](#flint-kart-104)
 (#104), Firefox's frame rate ([#121](#firefoxs-cadence-121)) and phone frame pacing ([#140](#frame-rate-on-phones-140)) done, epic #94. The browser entry runs the real `PlayerApp`: it fetches a game bundle
 with a progress bar, serves every read from it through the vfs, opens the
 WebGPU device without blocking and draws to a page canvas that follows the
@@ -193,12 +193,20 @@ while the vfs left file-reading code dead).
 
 ## play.chaps.dev (#103)
 
+> **Since #1813 the site is its own repo**,
+> [chrischaps/play.chaps.dev](https://github.com/chrischaps/play.chaps.dev).
+> The steps below still run, in that repo's `deploy.yml`, on a Flint
+> checkout at the commit its `games.toml` pins (`[flint] ref`). `games.toml`
+> and `build.py` moved there. Here, `play.yml` became the "Web trial": the
+> player built the same way and Sun Prints exported with it, deploying
+> nothing. See [The site leaves the engine](#the-site-leaves-the-engine-1813).
+
 **One address for every game.** `play.chaps.dev/?game=float` plays SET +
 DRIFT, and the next game is one more `?game=`. A subdomain per game was the
 other choice. One site wins because the player is the same 7 MB of wasm for
 every game, so a visitor who has played one has the engine cached for the
 next. It also needs one DNS record and one Pages site, and a new game is a
-few lines in `tools/play-site/games.toml`, not a new repo.
+few lines in the site's `games.toml`, not a new repo.
 
 **What the site is.** `.github/workflows/play.yml` builds it on every push
 to `main` that touches the player, and on a manual run:
@@ -301,6 +309,38 @@ same path. A threaded AudioWorklet build would need cross-origin isolation
 headers, which GitHub Pages can't set (the issue's second risk). #136 mixes
 in an AudioWorklet without them, in a second wasm (see Sound).
 
+
+## The site leaves the engine (#1813)
+
+**Why.** Every game carries Flint as a git subtree, so every byte of this
+repo is in every game (ADR 0122). A richer front page for play.chaps.dev
+(chaps.dev's look, films, more than a list) would have put a website in
+Float, FlintKart and the rest. And `crates/flint-player/index.html` is
+what any `flint export web` ships, so a curated front page there would
+have been every exporter's.
+
+**What moved.** `tools/play-site/games.toml` and `build.py` went to
+chrischaps/play.chaps.dev, with the Pages deploy and the custom domain.
+`games.toml` gained `[flint] ref`, a Flint commit pinned the way each game
+is, so an engine push can't change the site either. Its front page (Astro,
+chaps.dev's palette) is at `/`, and the exported player is at `play/`.
+
+**What stayed.** The player, its doorway, and `flint export web`. Also Sun
+Prints (`tools/play-site/sunprint/`), which the site packs as a `path`
+game from its Flint checkout, and `play.yml`, now a trial that builds the
+player and exports Sun Prints at every engine commit. That keeps the
+browser path tested between pin moves. The site's own weekly run builds
+every game against Flint `main` without deploying.
+
+**`--home`.** For the player at `play/` to hand over to a front page, `flint
+export web --home <url>` writes `home` into `games.json`. With several games
+listed and none named, the doorway goes there instead of drawing its own
+list, and `quit_game()` goes back there. An `?embed=1` iframe keeps the
+player's own list. Only a path or an http(s) URL is allowed, since the page
+navigates to it. The old addresses (`/?game=float`, and chaps.dev's
+`/?game=<id>&embed=1` iframes) are the front page's to forward: its first
+script sends any `game`, `bundle`, `scene` or `embed` query on to `play/`.
+
 ## flint export web (#106)
 
 `flint export web <game> [--out dir]` runs the site's steps for any one
@@ -328,6 +368,21 @@ The demo bundle was large because the tavern's `wooden_bench.glb` (31 MB) and
 `wood_planks.png` (27 MB) were; #759 capped both at 2048 texels a side
 (3.6 MB and a 1.9 MB `wood_planks.jpg`). The packer doesn't drop files no
 scene reads.
+
+**One scene of a project** (#1803): `flint export web <x.scene.toml>` packs
+that scene and what it reaches from its project's root (`flint bundle
+<scene>`, #382), so a repo of many demos ships each on its own; the id is
+the scene's stem, the title its `[scene] name`, and the root `bundle.toml`'s
+`name` and `[web]` are left to the whole project. `games.toml`'s `scene`
+key is that path in a repo, and `build.py` exports `<repo>/<scene>`.
+flint-demos is listed that way, six cards from one pin. Checked (2026-11-28,
+build.py `--only` the six from flint-demos `1e7a176`): Plaintext 1.44 MB,
+Kindling 1.32, Understudy 11.91, Relief 7.47, the Luminarium 10.92,
+Murmuration 0.42, each with its poster, and each plays in `flint-player
+--bundle` from its pack alone. Two gaps it found: a terrain spec's layer
+textures were never packed (#1802, `check/references.rs` now reads
+`.terrain.toml`), and a scene path a script builds at run time is out of
+the packer's sight, so a game writes such paths out whole.
 
 ## Flint Kart (#104)
 
@@ -548,6 +603,14 @@ the page's `#perf` panel):
   `requestAnimationFrame` loop of the page's own, timed by rAF's
   timestamps. Timing the player's callbacks instead showed jitter that no
   one sees (p99 23 ms where rAF said 16.8).
+- **mean** (#1318): the window's span over its frames, which doesn't snap to
+  refreshes, marked `GPU-bound` with its inputs when the page is unpaced
+  (`fps=native`), the player's work is under half the frame and the frames
+  miss the refresh (read from the same rAF intervals,
+  `frame_rate::estimate_refresh`). Then it is the GPU's ms a frame, the
+  number #568 counted submissions for: Float with Kuwahara at 3840x2160 in
+  Chrome read p50 33.4 and mean 38.4 against timestamps of 38.2 to 39.1
+  (`tools/web-perf/README.md`, "GPU-bound pages").
 - **worst**: the longest gap between the player's frames, and how much of
   it was the player's own work. A long frame with little work in it is the
   browser's, not ours.
@@ -649,7 +712,7 @@ buffer, on the main thread. `?perf=1` now counts what it mixes: a
 really mixes, and the one-shots it skipped or stole; the `audio` line
 gains the mean time to mix one buffer.
 
-**Where the time goes.** `crates/flint-audio/examples/mix_bench.rs` builds Float's mixer on
+**Where the time goes.** `packages/audio/crates/flint-audio/examples/mix_bench.rs` builds Float's mixer on
 kira's mock backend and times one 2048-frame buffer natively. Pausing the
 six loops Float keeps at volume 0 (four songs, rain, storm) saved only
 7%: a paused-or-not plain voice costs about 0.013 ms. A kira **spatial
@@ -776,16 +839,16 @@ RTX 4070 laptop, release build, 1920x1080 output, `flint render
 | full screen at `--pixels-per-point 2` (16 px cells) | | 0.043 / 0.040 | |
 
 Re-measured for #337 after edges (#267) and tone normalisation (#289)
-were on by default and in the demo. Same machine, Vulkan, `--ascii-scope
-screen`, best of 3 alternated with main:
+were on by default and in the demo. Same machine, Vulkan, `--style
+ascii:scope=screen`, best of 3 alternated with main:
 
 | | main (b9aabc3) | #337 |
 |---|---|---|
 | edges on (default), no styled entities | 0.39--0.43 | 0.43 ms |
 | edges on, over the demo's props | 0.518 | 0.447 ms |
-| `--ascii-edges 0`, no styled entities | 0.049 | 0.048 ms |
-| `--ascii-edges 0`, over the props (barrel normalised) | 0.150 | 0.094 ms |
-| `--ascii-edges 0`, over the props, no `normalize` | 0.075 | 0.074 ms |
+| `--style ascii:edges=0`, no styled entities | 0.049 | 0.048 ms |
+| `--style ascii:edges=0`, over the props (barrel normalised) | 0.150 | 0.094 ms |
+| `--style ascii:edges=0`, over the props, no `normalize` | 0.075 | 0.074 ms |
 
 Most of the gap was the statistics: one fragment a lattice row walked
 320 samples, 180 threads in all, latency-bound. Summed in runs of 20,
@@ -1093,6 +1156,20 @@ of the control). `edges = 0` in a scene's
 at the price of the line glyphs. A cheaper edge detector for phones
 (half resolution, the steps alone, or the flat test as its own small
 pass in front of the heavy one) is the follow-up.
+
+**Without the wasm patch (#1317).** The page now takes
+`?skip_pass=Style%20edges`, which leaves out the shared edge pass's
+work. Its readers still get the edge target, empty from the first frame,
+as the "returning at once" stub above left it. It also takes
+`?repeat_pass=<label>:<N>`, which draws a part N times. Both are keyed by
+the GPU rows' labels, so a site copy with a patched shader is needed only
+to cut part of a pass, as the "full path skipped" row did. The book's
+Profiling guide, "Costing a part without timestamps", says how. Checked
+in desktop Chrome 157 (RTX 4070, `tools/web-perf/run.mjs`, the ASCII
+edges fixture, 1920x1080, 2026-11-20) on the branch's Play-site build:
+the page recorded 27 render passes a frame, 26 with the skip (and no
+`Style edges` row), and 30 with `repeat_pass=Style%20edges:4`. The edge
+lines left the picture. The Pixel's figure is still to be taken.
 
 ## Touch (#132)
 
@@ -1771,7 +1848,7 @@ isolated, and GitHub Pages can't send the COOP/COEP headers that takes. So
 the worklet runs **a second wasm** with its own copy of kira, and the main
 thread talks to it by `postMessage`:
 
-- `crates/flint-audio-worklet` is that wasm: kira with no features (no cpal,
+- `packages/audio/crates/flint-audio-worklet` is that wasm: kira with no features (no cpal,
   no decoders), a `Mixer` set up as `AudioEngine` sets kira up on the
   desktop, and a C ABI with **no imports**, so the processor instantiates it
   with `{}` and needs no wasm-bindgen glue (a worklet has no `TextDecoder`
@@ -1816,8 +1893,12 @@ thread talks to it by `postMessage`:
   error, no `ready` within 4 s), `AudioEngine::poll` notices, starts the old
   main-thread stream, and `AudioSystem` replays its sources. `?mixer=main`
   asks for the main thread outright, for comparisons. A scene with a
-  `music_session` also stays on the main thread: the suite clocks itself on
-  kira's manager (`manager_mut`), which only exists there.
+  `music_session` mixes in the worklet too since #1216 (ADR 0135): the suite
+  plays on `flint_audio::clocked::ClockedMixer`, whose remote side is the
+  `ClockNew`/`StemBusNew`/`StemPlay`/`..At` commands, and its clock's ticks
+  come back in the worklet's reports. Until #1216 it stayed on the main
+  thread. If the worklet fails, the suite starts again on the main-thread
+  mixer (`AudioEngine::mixer_epoch`).
 - The worklet's `AudioContext` asks for `latencyHint: "balanced"` and runs at
   the device's own rate (48 kHz on most phones), so the browser no longer
   resamples kira's 44.1 kHz output.
@@ -1947,6 +2028,37 @@ gzip -9:
 | after #754, without `music`, `rhythm`, `procgen` and `living` | | 11.23 MB | 4.28 MB |
 | after #754, `--no-default-features` | | 10.92 MB | 4.14 MB |
 
+### Packages (#1336)
+
+What leaving the feature packages out saves, measured once by hand on
+2026-11-25 at `8c4501ec` plus #1336's branch (Windows 11, x86_64 MSVC, rustc
+1.99.1, trunk 0.21.14 with its wasm-opt 123 `-Oz`, gzip -9 of the `.wasm`).
+**All** is the default build: every package. **None** leaves out every
+package (living, music, rhythm, procgen, debug-hud) and keeps the devices
+(`audio`, `gamepad`) and `frame-history`. **Standard** keeps the standard
+tier (procgen, debug-hud): what a game listing none of the feature packages
+gets. The desktop builds share one target dir, one after the other; the web
+builds run from `crates/flint-player`, where `index.html` is.
+
+| Build | Command | Size | gzip -9 |
+|---|---|---|---|
+| Release player, all | `cargo build --release -p flint-player --bin flint-player` | 77.04 MB | |
+| Release player, standard | the same `--no-default-features --features audio,gamepad,frame-history,debug-hud,procgen` | 74.26 MB (-3.6%) | |
+| Release player, none | the same `--no-default-features --features audio,gamepad,frame-history` | 70.20 MB (-8.9%) | |
+| Web `.wasm`, all | `trunk build --release --cargo-profile web-release` | 18.25 MB | **6.84 MB** |
+| Web `.wasm`, standard | the same `--no-default-features --features audio,gamepad,frame-history,debug-hud,procgen` | 17.65 MB | 6.60 MB (-3.5%) |
+| Web `.wasm`, none | the same `--no-default-features --features audio,gamepad,frame-history` | 16.62 MB | **6.19 MB** (-9.5%) |
+
+The packages are a tenth of either binary. Leaving them out saves 6.8 MB of
+desktop player and 0.65 MB on the wire. The rest is the kernel, and the
+render features and standard packages that have no switch yet (ADR 0136's
+later phases).
+
+The default web build is now 6.84 MB gzipped, against 4.70 MB at #754 and
+the "4 MB gzip line" above. A second `wasm-opt -Oz` pass over it saves 0.2%,
+so it was optimized. What grew between #754 and now is not measured here
+(#1526).
+
 The **size probe** is a throwaway bin, not committed. It builds a
 `PlayerApp` from a `black_box` world and passes opaque bytes to
 `rhai::Engine::eval`, `image::load_from_memory`, `toml::from_str` and
@@ -1974,7 +2086,7 @@ The showcase film is not part of the wasm or any bundle, so the 4 MB gzip
 line above doesn't count it. It is a click-to-play film on the Flint page,
 loaded on its own (`preload="none"` with its poster), and these are its
 sizes, recorded so the next cut can be held to them. The storyboard
-(`flint-examples/tools/showcase/storyboard.md`, "The 16:9 cut") has the whole table.
+(`flint-examples/film/storyboard.md`, "The 16:9 cut") has the whole table.
 
 | File | Size | |
 |---|---|---|

@@ -1,6 +1,7 @@
 # Flint's CI. No GPU here, and AudioManager::new() / Gilrs::new() can fail
 # headless, so most of the native test suite stays local for now (`cargo
-# test`). The GPU tests and render goldens run on a software adapter (#314).
+# test`). The GPU tests, render goldens and the CLI's --json contract
+# (json_cli, #1268) run on a software adapter (#314).
 name: CI
 
 on:
@@ -27,15 +28,19 @@ jobs:
         with:
           components: rustfmt
 
+      # The token lets scripts/package-deps-check.py ask whether each of its
+      # exceptions' issues is still open (#1624): one closed fails the run
       - name: cargo fmt --all --check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/ci.sh
 
   # Native clippy over the default members (#757). Warnings are printed and
   # don't fail the job; a deny-level lint does (clippy's correctness group and
   # anything a crate denies), and so does code that doesn't compile natively,
   # tests and examples included, which nothing else in CI builds. The root
-  # clippy.toml's vfs and `as_float` rules warn here in every runtime crate
-  # and fail in the five that deny them (#761).
+  # clippy.toml's rules (#761: the vfs reads, `as_float`, the wgpu and egui
+  # seams) fail here in every crate, native-only code included (#979).
   # Run it locally with `bash scripts/ci.sh --full`.
   clippy:
     name: clippy (native)
@@ -118,31 +123,164 @@ jobs:
       - name: cargo check -p flint-cli --no-default-features
         run: bash scripts/headless-check.sh --build
 
-      # The book against the script API (#695): the generated reference
-      # (docs/book/src/reference/script-api.md) and the scripting chapter's
-      # script-api tables match the engine's declarations, and no chapter
-      # calls a function the engine doesn't have (docs/book/script-api-allow.txt
-      # lists the Rust and shader names that aren't script calls). Same binary
-      # as the step above. Fix a stale page with `flint script api --book`.
-      - name: flint script api --check-book
-        run: cargo run -p flint-cli --no-default-features --bin flint -- script api --check-book
+      # Every crate, schema file, script module and command belongs to one
+      # package's manifest (packages/<name>/package.toml, #1331), checked in
+      # the headless build. A lib test: the command tree is flint-cli's own.
+      # It is the build with no package at all (#1333), so `absent::` holds
+      # each left-out command to exit 2 naming its package. Quoted: `: ` in
+      # a plain YAML value starts a mapping, and unquoted these two lines
+      # broke the whole file, so from c3dfc8c7 to #1525 no job ran at all.
+      - name: 'cargo test -p flint-cli --no-default-features --lib package:: absent::'
+        run: 'cargo test -p flint-cli --no-default-features --lib -- package:: absent::'
 
-      # The book's environment page (#715) against the table every FLINT_*
-      # switch is read through (flint_core::env). Fix it with `flint env --book`.
-      - name: flint env --check-book
-        run: cargo run -p flint-cli --no-default-features --bin flint -- env --check-book
+      # The book is its own repository since #1753 (chrischaps/flint-book),
+      # and its CI checks it against this repository's main: the script API
+      # reference and tables (`flint script api --check-book`), the
+      # environment page (`flint env --check-book`), the crate table
+      # (`flint-arch-analyzer --check-book`) and docs-check over its pages,
+      # on every push there and nightly. A change here the book describes
+      # gets a companion PR there.
+      #
+      # What stays here is docs-check over this repository's own prose
+      # (#375): every `--flag` on a `flint` command line in the CLAUDE.md
+      # files, the README, the init templates and the packages' own pages
+      # (packages/<name>/docs/, #1563) is one that command's --help lists,
+      # every `[post_process.styles.<name>]` is a registered style, every
+      # image a package page keeps exists, and every `flint-examples/<path>`
+      # and link into that repository names a file it has (#984; its tree
+      # comes from GitHub's API). The binary has every package (`packages`,
+      # #1333) and still no device crate. Names that aren't drift:
+      # scripts/docs-check-allow.txt.
+      - name: build flint (every package)
+        run: cargo build -p flint-cli --no-default-features --features packages --bin flint
 
-      # The book's prose against the CLI (#375): every `--flag` on a `flint`
-      # command line in the book and the CLAUDE.md files is one that
-      # command's --help lists, every `[post_process.styles.<name>]` is a
-      # registered style, every image a page links exists, and every
-      # `flint-examples/<path>` and link into that repository names a file it
-      # has (#984; its tree comes from GitHub's API). Same binary.
-      # Names that aren't drift: docs/book/docs-check-allow.txt.
       - name: docs-check
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/docs-check.py --flint target/debug/flint
+
+      # The vehicle package's example (#1629): one lap of its test track,
+      # played headless at 1/60, 1/30 and 1/144 s frames by the same input
+      # script. It fails when the kart leaves the track, flips or doesn't
+      # finish, or when the laps are over 0.1 s apart (ADR 0140 decision 8).
+      # Same binary: `packages` has vehicle, and a playtest draws nothing.
+      - name: vehicle test track lap
+        run: python3 packages/vehicle/examples/test_track/playtests/lap_check.py --flint target/debug/flint
+
+      # The terrain package's example (#1826): a ball rolled down the
+      # Mountain's 2 km slope must reach the glade and be stopped by a
+      # trunk, twice, the two reports byte-identical (each bakes the recipe
+      # afresh). Then the package's examples index holds its folder. Same
+      # binary: `packages` has terrain and physics.
+      - name: terrain mountain roll
+        run: python3 packages/terrain/examples/mountain/playtests/roll_check.py --flint target/debug/flint
+      - name: terrain examples index
+        run: target/debug/flint examples --dir packages/terrain/examples --check
+
+  # The package matrix (#1336, epic #1328): flint-player and flint-cli built
+  # with no package, the standard set alone (what a game listing none of the
+  # feature packages gets), each package alone and all of them, read from
+  # packages/*/package.toml. A package that compiles only when everything is
+  # on fails here, naming the configuration; so does a tree that links a
+  # crate of a package left out. Devices are off throughout, so no headers
+  # are installed. Every configuration shares the one target dir, and the
+  # run goes on past a failure, listing each.
+  # Run it locally with `bash scripts/package-check.sh --build`.
+  packages:
+    name: package matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package-matrix
+          cache-on-failure: true
+
+      - name: scripts/package-check.sh --build
+        run: bash scripts/package-check.sh --build
+
+  # Epic #1328's done-when the way a game meets it (#1525): a flint with no
+  # package runs `flint init` (whose [packages] lists no feature package)
+  # and `flint build` there, and the binaries that build wrote are asked.
+  # The build's own `cargo tree` holds no left-out package's crate and the
+  # built flint has only the packages the plan put in; its `flint schema
+  # --list` has no living_prop, shallow_wooze or music_session; `flint
+  # check` on a scene with a living_prop exits 1 naming `living = "*"`; and
+  # with living listed, the built flint and player both say this build
+  # lacks it. A game's build keeps sound, gamepads and the file dialogs, so
+  # this job installs the headers the clippy job does. Its own job, so the
+  # real build runs beside the matrix's checks, not after them.
+  # Run it locally with `python3 scripts/package-done-when.py`.
+  #
+  # Then epic #1548's gate (#1560): the toy package
+  # (tests/fixtures/packages/toy) is copied to packages/toy/ and
+  # scripts/package-sync.py run, which may change only its generated blocks
+  # in the two launchers' Cargo.toml; the stock flint-player and flint build,
+  # and the flint built lists toy, checks its game clean, plays its spring
+  # (a component, a fixed-step hook, a script module) and runs its command.
+  # Then the folder is deleted, the script run again, both build again, and
+  # the checkout must be byte for byte as before. A toy that needs any other
+  # edit fails to build. Run it locally with `python3 scripts/package-toy.py`.
+  package-done-when:
+    name: package done-when
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package-done-when
+          cache-on-failure: true
+
+      - name: Build headers
+        timeout-minutes: 15
+        run: bash scripts/linux-build-deps.sh
+
+      - name: scripts/package-done-when.py
+        run: python3 scripts/package-done-when.py
+
+      - name: scripts/package-toy.py
+        run: python3 scripts/package-toy.py
+
+  # Epic #1611's gate the way a game meets it (#1624): a flint with no
+  # package runs `flint init --template 2d` (five `= false` lines of its
+  # own, ADR 0138 decision 7), the script sets the rest of the standard tier
+  # false, and `flint build` builds that game's player and CLI on the kernel
+  # alone. Its cargo tree must hold no package's crate, the built flint must
+  # say it has no package, `flint check` must pass, and `flint playtest`
+  # plays the scene headless with an input script: WASD moves the sprite and
+  # the HUD draws. The crate graph's rule itself is scripts/package-deps-check.py,
+  # which the rustfmt job runs (scripts/ci.sh). A game's build keeps the
+  # device options, so the headers go in first. Its own job, beside the
+  # done-when's builds, not after them.
+  # Run it locally with `python3 scripts/package-kernel-2d.py`.
+  kernel-2d:
+    name: kernel 2d
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-2d
+          cache-on-failure: true
+
+      - name: Build headers
+        timeout-minutes: 15
+        run: bash scripts/linux-build-deps.sh
+
+      - name: scripts/package-kernel-2d.py
+        run: python3 scripts/package-kernel-2d.py
 
   # The GPU tests and render goldens (#314) on WARP, the software DX12
   # adapter every Windows ships. A runner has no GPU, and these tests skip
@@ -152,18 +290,18 @@ jobs:
   #   WGPU_BACKEND=dx12 WGPU_ADAPTER_NAME="Microsoft Basic Render Driver" \
   #   FLINT_REQUIRE_GPU=1 cargo test -p flint-cli --test render_goldens
   #
-  # Not blocking for now (#757). When it was made so, this job had failed on
-  # every run since 2026-11-09 (both test steps), so a red run had stopped
-  # meaning anything and hid the other jobs' results. `continue-on-error`
-  # lets the run go green while the job still shows its own failure, its
-  # summary and its artifact. Take the line out when the tests pass on main
-  # again; which tests to fix or drop is the test-suite audit's question
-  # (see #572 and #560).
+  # A failure here fails the run, like any other job (#1138). From #757 to
+  # #1138 the job had `continue-on-error`, because it had failed on every
+  # run since 2026-11-09 and a red run had stopped meaning anything. That
+  # also let a real regression go unseen: from 16 Nov a tweened style param
+  # kept a new bind group every frame (#507's band textures, fixed in
+  # #1240), and every run stayed green. The tests have passed on every main
+  # run that built since 2026-11-18. A WARP-only quirk is fixed or its test
+  # dropped (the test-suite audit, #572 and #560), not hidden here again.
   gpu:
     name: GPU tests (WARP)
     runs-on: windows-latest
     timeout-minutes: 60
-    continue-on-error: true
     env:
       WGPU_BACKEND: dx12
       WGPU_ADAPTER_NAME: Microsoft Basic Render Driver
@@ -215,6 +353,12 @@ jobs:
       - name: cargo test -p flint-render --test stylize
         run: cargo test -p flint-render --test stylize
 
+      # The render-feature seam's toy (ADR 0141, #1736): every point of the
+      # seam a package's render half joins, on WARP, as every move lands on it
+      - name: cargo test -p flint-render --test feature_seam
+        if: success() || failure()
+        run: cargo test -p flint-render --test feature_seam
+
       # Even when the GPU tests failed: one regression should show in both,
       # and the goldens' numbers are the cross-adapter record
       - name: cargo test -p flint-cli --test render_goldens
@@ -240,6 +384,42 @@ jobs:
           --case invert --case edges-view --case pencil-full --case watercolor
           --require-gpu --out-dir target/tmp/stylize-goldens-fxc
 
+      # The global --json (#710) with the real binary: every windowless
+      # command answers with one JSON document, a window command refuses it,
+      # `play --list-keys` answers wherever --json goes. Here because this job
+      # has built flint (a second test binary is all it adds) and has an
+      # adapter, so the render cases run too. Before #1268 no CI job ran it:
+      # `flint play --json` exited 2 from #717 (the player's own --json
+      # shadowed the global) until #1184, and nobody saw the red test
+      - name: cargo test -p flint-cli --test json_cli
+        if: success() || failure()
+        run: cargo test -p flint-cli --test json_cli
+
+      # `flint schema` as data and `flint validate`'s references (#684),
+      # with the real binary. No GPU, but here for the same reason as the
+      # step above: flint is built. Before #1285 no CI job ran it, and its
+      # copy of `collider`'s fields was red on main from #729 (17 Nov) to
+      # #1054 (21 Nov), unseen
+      - name: cargo test -p flint-cli --test schema_cli
+        if: success() || failure()
+        run: cargo test -p flint-cli --test schema_cli
+
+      # The kernel's goldens on a build with no package (#1745): every case
+      # of crates/flint-cli/tests/golden/stylize.goldens.toml, and every
+      # package's list skipped, saying so. The render_goldens step above ran
+      # every list on the all-on build with --require-packages. Last, as it
+      # rebuilds target/debug/flint.exe without the packages (flint-render
+      # and below are the same build, so it relinks the CLI and player)
+      - name: Kernel goldens with no package (--no-default-features)
+        if: success() || failure()
+        shell: bash
+        run: |
+          cargo build -p flint-cli --bin flint --no-default-features
+          target/debug/flint.exe goldens --require-gpu \
+            --out-dir target/tmp/kernel-goldens 2>&1 | tee target/kernel-goldens.txt
+          grep -q "^  list  the kernel's" target/kernel-goldens.txt
+          ! grep -q "^  list  \`" target/kernel-goldens.txt
+
       - name: Goldens summary
         if: always()
         shell: bash
@@ -247,6 +427,8 @@ jobs:
           python scripts/goldens-summary.py target/tmp/stylize-goldens/report.json >> "$GITHUB_STEP_SUMMARY"
           echo "#### The FXC step (WGPU_DX12_COMPILER=fxc)" >> "$GITHUB_STEP_SUMMARY"
           python scripts/goldens-summary.py target/tmp/stylize-goldens-fxc/report.json >> "$GITHUB_STEP_SUMMARY"
+          echo "#### The kernel's cases with no package (#1745)" >> "$GITHUB_STEP_SUMMARY"
+          python scripts/goldens-summary.py target/tmp/kernel-goldens/report.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload renders and diffs
         if: always()
@@ -288,18 +470,3 @@ jobs:
       - name: scripts/changelog-check.sh
         run: bash scripts/changelog-check.sh "origin/${{ github.base_ref }}"
 
-  # The book's crate table (#764): tools/arch-analyzer writes it from every
-  # Cargo.toml into docs/book/src/architecture/crate-graph.md, between the
-  # crate-table markers. Fails when a dependency changed and the page didn't.
-  # Fix it with `cargo run -p flint-arch-analyzer -- --book` and commit the page.
-  crate-table:
-    name: crate table
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: flint-arch-analyzer --check-book
-        run: cargo run --locked -p flint-arch-analyzer -- --check-book

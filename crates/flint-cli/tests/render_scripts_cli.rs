@@ -84,7 +84,12 @@ fn schemas() -> PathBuf {
 }
 
 fn render(dir: &Path, out: &str, args: &[&str]) -> Output {
-    std::process::Command::new(FLINT)
+    render_command(dir, out, args).output().expect("run flint")
+}
+
+fn render_command(dir: &Path, out: &str, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new(FLINT);
+    command
         .arg("render")
         .arg(dir.join("floor.scene.toml"))
         .arg("--schemas")
@@ -97,9 +102,8 @@ fn render(dir: &Path, out: &str, args: &[&str]) -> Output {
         .arg("48")
         .arg("-o")
         .arg(dir.join(out))
-        .args(args)
-        .output()
-        .expect("run flint")
+        .args(args);
+    command
 }
 
 fn timeline(dir: &Path) -> String {
@@ -588,6 +592,46 @@ fn a_script_print_never_reaches_the_json_report() {
     }
 }
 
+/// #1010: the per-script load line and the system's count are the log's,
+/// so the default filter shows them and `RUST_LOG=warn` quiets them.
+#[test]
+fn rust_log_quiets_the_script_load_lines() {
+    let dir = project("load_lines");
+    let run = |rust_log: Option<&str>, out: &str| {
+        let mut command = render_command(&dir, out, &["--scripts", "--time", "0.5"]);
+        match rust_log {
+            Some(filter) => command.env("RUST_LOG", filter),
+            None => command.env_remove("RUST_LOG"),
+        };
+        command.output().expect("run flint")
+    };
+    let shown = run(None, "default.png");
+    if no_gpu(&shown) {
+        return;
+    }
+    ok(&shown);
+    let err = plain(&stderr(&shown));
+    let loaded = err
+        .lines()
+        .find(|l| l.contains("Loaded: director"))
+        .unwrap_or_else(|| panic!("no load line under the default filter: {err}"));
+    assert!(
+        loaded.contains("DEBUG") && loaded.contains("load:"),
+        "{loaded}"
+    );
+    assert!(
+        err.contains("Script system initialized (1 scripts)"),
+        "{err}"
+    );
+
+    let quiet = run(Some("warn"), "quiet.png");
+    ok(&quiet);
+    let err = plain(&stderr(&quiet));
+    for line in ["Loaded: director", "Script system initialized"] {
+        assert!(!err.contains(line), "{line:?} under RUST_LOG=warn: {err}");
+    }
+}
+
 /// The floor drawn in ASCII from `on_init`, its cells easing from 4 to 16
 /// points over two seconds.
 const STYLER: &str = r#"
@@ -673,6 +717,66 @@ fn a_look_fade_is_captured_at_each_moment_of_it() {
         read("fade1.png") != read("fade2.png"),
         "the fade arrived at 1 s"
     );
+}
+
+/// Kindling's shape (#1157): the scene authors one look, a script cuts to a
+/// second and later fades to a third. The cut and the fade are taken at the
+/// same capture, so a capture that laid only the last request faded from the
+/// authored look, not from the cut's.
+const THREE_LOOKS: &str = r#"
+let cut = false;
+let faded = false;
+fn on_update() {
+    let t = total_time();
+    if !cut && t >= 0.5 { set_look("graphite"); cut = true; }
+    if !faded && t >= 1.0 { set_look("ink_wash", 2.0); faded = true; }
+}
+"#;
+
+/// A scene that authors `look`, and a script set to `THREE_LOOKS`.
+fn author_look(dir: &Path, look: &str) {
+    std::fs::write(
+        dir.join("floor.scene.toml"),
+        format!("{SCENE}\n[post_process]\nlook = \"{look}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("scripts/tint.rhai"), THREE_LOOKS).unwrap();
+}
+
+/// #1157: a fade's source is the look on screen when it was asked. At the
+/// midpoint of a graphite to ink wash fade, a scene authoring blueprint
+/// (cut to graphite first) draws what a scene authoring graphite does,
+/// byte for byte; before the fix it drew blueprint's white lines on blue.
+#[test]
+fn a_fade_after_a_cut_starts_from_the_cut_not_the_authored_look() {
+    let dir = project("three_looks");
+    author_look(&dir, "blueprint");
+    let args = |t: &'static str| ["--scripts", "--time", t];
+    let o = render(&dir, "blueprint_mid.png", &args("2"));
+    if no_gpu(&o) {
+        return;
+    }
+    ok(&o);
+    ok(&render(&dir, "blueprint_at_start.png", &args("0")));
+    ok(&render(&dir, "graphite_held.png", &args("0.9")));
+    ok(&render(&dir, "ink_wash_arrived.png", &args("3")));
+    author_look(&dir, "graphite");
+    ok(&render(&dir, "graphite_mid.png", &args("2")));
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    assert!(
+        read("blueprint_mid.png") == read("graphite_mid.png"),
+        "the fade's middle depends on the look authored before the cut"
+    );
+    for other in [
+        "blueprint_at_start.png",
+        "graphite_held.png",
+        "ink_wash_arrived.png",
+    ] {
+        assert!(
+            read("blueprint_mid.png") != read(other),
+            "the fade's middle is {other}"
+        );
+    }
 }
 
 /// #497: a capture's scripts read the look it draws with (`--look` here,
@@ -981,6 +1085,150 @@ fn on_update() {
     assert!(stderr(&o).contains("--particle-time"), "{}", stderr(&o));
 }
 
+/// #1726: a script reads what's alive after `--script-time`, a scene
+/// emitter's count and a played effect's, and sees the effect's handle die
+/// once it's stopped and its last spark is spent. The counts held to the F3
+/// panel's are `flint-particles`' `player::module_tests`.
+#[test]
+fn a_script_reads_particle_counts() {
+    let dir = project("particle-counts");
+    std::fs::create_dir_all(dir.join("particles")).unwrap();
+    std::fs::write(dir.join("particles/sparks.particles.toml"), SPARKS).unwrap();
+    let scene = format!(
+        "{SCENE}\n[entities.fountain.transform]\nposition = [1.0, 0.2, 0.0]\n\
+         [entities.fountain.particle_emitter]\nemission_rate = 60.0\n\
+         lifetime_min = 0.5\nlifetime_max = 0.8\n"
+    );
+    std::fs::write(dir.join("floor.scene.toml"), scene).unwrap();
+    std::fs::write(
+        dir.join("scripts/tint.rhai"),
+        r#"
+let fx = -1;
+let frames = 0;
+fn on_update() {
+    frames += 1;
+    if frames == 1 { fx = play_effect("sparks", 0.0, 0.5, 0.0); }
+    if frames == 60 { stop_effect(fx); }
+    if frames % 15 == 0 {
+        let fountain = particle_count(get_entity("fountain"));
+        print(`counts ${frames} ${fountain} ${effect_count(fx)} ${effect_alive(fx)}`);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let o = render(&dir, "counts.png", &["--script-time", "3"]);
+    if no_gpu(&o) {
+        return;
+    }
+    ok(&o);
+    let err = plain(&stderr(&o));
+    let at = |frame: u32| -> (u32, u32, bool) {
+        let key = format!("counts {frame} ");
+        let line = err
+            .lines()
+            .find(|l| l.contains(&key))
+            .unwrap_or_else(|| panic!("no {key:?} in the log: {err}"));
+        let tail = &line[line.find(&key).unwrap() + key.len()..];
+        let words: Vec<&str> = tail.split_whitespace().collect();
+        assert!(words.len() >= 3, "{line}");
+        (
+            words[0].parse().unwrap(),
+            words[1].parse().unwrap(),
+            words[2].parse().unwrap(),
+        )
+    };
+    let (fountain, sparks, alive) = at(45);
+    assert!(fountain > 0, "the fountain emitted nothing: {err}");
+    assert!(sparks > 0 && alive, "the effect at 45: {sparks} {alive}");
+    let (_, sparks, alive) = at(75);
+    assert!(
+        sparks > 0 && alive,
+        "stopped, its sparks still fly: {sparks} {alive}"
+    );
+    let (fountain, sparks, alive) = at(165);
+    assert!(fountain > 0, "the fountain still emits");
+    assert_eq!(
+        (sparks, alive),
+        (0, false),
+        "the effect outlived its sparks"
+    );
+}
+
+/// A comet a script flies across the floor, laying a trail a metre at a
+/// time (`emission_per_meter`) and nothing standing still, whose sparks
+/// sink as they age.
+const COMET: &str = r#"
+[entities.comet.transform]
+position = [-1.5, 0.6, 0.0]
+[entities.comet.particle_emitter]
+emission_rate = 0.0
+emission_per_meter = 24.0
+max_particles = 400
+lifetime = 5.0
+speed = 0.0
+gravity = [0, -0.4, 0]
+blend_mode = "alpha"
+size = { start = [0.3, 0.3], end = [0.3, 0.3] }
+color = [0.1, 0.15, 0.8, 1.0]
+"#;
+
+#[test]
+fn particle_time_keeps_the_scripts_clock() {
+    // #1727: with --script-time, --particle-time used to take the particles
+    // off the scripts' clock and simulate them afterwards from where the
+    // scripts left the world, so a flown emitter drew no trail.
+    let dir = project("comet");
+    let scene = std::fs::read_to_string(dir.join("floor.scene.toml")).unwrap();
+    std::fs::write(dir.join("floor.scene.toml"), scene + COMET).unwrap();
+    std::fs::write(
+        dir.join("scripts/tint.rhai"),
+        r#"
+let frames = 0;
+fn on_update() {
+    frames += 1;
+    let x = -1.5 + 3.0 * (frames / 120.0);
+    set_position(get_entity("comet"), x, 0.6, 0.0);
+}
+"#,
+    )
+    .unwrap();
+    let at = |out: &str, args: &[&str]| {
+        let o = render(&dir, out, args);
+        if !no_gpu(&o) {
+            ok(&o);
+        }
+        o
+    };
+    if no_gpu(&at("scripts.png", &["--script-time", "2"])) {
+        return;
+    }
+    at("both.png", &["--script-time", "2", "--particle-time", "2"]);
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    assert!(
+        read("both.png") == read("scripts.png"),
+        "--particle-time took the particles off the scripts' clock"
+    );
+    // Stopped at --particle-time 1, the trail is half laid: the one the run
+    // that ended at 1 s drew, as nothing else here is the scripts'.
+    at("half.png", &["--script-time", "2", "--particle-time", "1"]);
+    at("one.png", &["--script-time", "1"]);
+    assert!(
+        read("half.png") != read("scripts.png"),
+        "the trail didn't stop"
+    );
+    assert!(
+        read("half.png") == read("one.png"),
+        "the trail stopped elsewhere"
+    );
+    // Past the scripts' clock they run on from the world the scripts left
+    at("on.png", &["--script-time", "1", "--particle-time", "2"]);
+    assert!(
+        read("on.png") != read("one.png"),
+        "the particles didn't run on"
+    );
+}
+
 #[test]
 fn a_script_loads_a_living_preset() {
     let dir = grove("preset", r#"fn on_init() { load_living_preset("quick"); }"#);
@@ -1244,4 +1492,330 @@ fn a_ui_document_is_drawn_over_the_capture() {
     let wrong = render(&dir, "wrong.png", &["--ui-focus", "goo"]);
     assert!(!wrong.status.success());
     assert!(stderr(&wrong).contains("goo"), "{}", stderr(&wrong));
+}
+
+/// A text input's caret is drawn headless (#1229): `--ui-focus` gives the
+/// name field focus as a click would, and its caret (pure red here) is drawn
+/// at the start of its empty box; without focus there is none.
+#[test]
+fn ui_focus_shows_a_text_inputs_caret() {
+    let dir = project("ui_text_input");
+    std::fs::create_dir_all(dir.join("ui")).unwrap();
+    std::fs::write(dir.join("flint.toml"), "[project]\n").unwrap();
+    std::fs::write(
+        dir.join("scripts/tint.rhai"),
+        "load_ui(\"ui/name.ui.toml\");\nfn on_update() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("ui/name.ui.toml"),
+        "[ui]\nstyle = \"ui/name.style.toml\"\n\n[elements.name]\ntype = \"text_input\"\nclass = \"field\"\n",
+    )
+    .unwrap();
+    // A black box 4..60 x 4..44, its inside from 10; a 24-point font makes
+    // a 2-point caret, 10..12 across
+    std::fs::write(
+        dir.join("ui/name.style.toml"),
+        "[styles.field]\nx = 4\ny = 4\nwidth = 56\nheight = 40\npadding = [6, 6, 6, 6]\nfont_size = 24\nbg_color = [0.0, 0.0, 0.0, 1.0]\ncaret_color = [1.0, 0.0, 0.0, 1.0]\n",
+    )
+    .unwrap();
+    let at = |name: &str, x: u32| {
+        let image = image::open(dir.join(name)).unwrap().to_rgba8();
+        let p = image.get_pixel(x, 24);
+        [p[0], p[1], p[2]]
+    };
+
+    let unfocused = render(&dir, "unfocused.png", &["--scripts"]);
+    if no_gpu(&unfocused) {
+        return;
+    }
+    ok(&unfocused);
+    assert_eq!(at("unfocused.png", 10), [0, 0, 0], "no focus, no caret");
+
+    ok(&render(&dir, "focused.png", &["--ui-focus", "name"]));
+    let caret = at("focused.png", 10);
+    assert!(
+        caret[0] > 200 && caret[1] < 40 && caret[2] < 40,
+        "the caret at the box's start: {caret:?}"
+    );
+    assert_eq!(at("focused.png", 30), [0, 0, 0], "and only there");
+}
+
+/// #1731: `terrain_height` reads the ground in a capture, as in the player.
+/// The `terrain_grass` fixture's terrain, placed at `[-32, 0, -32]`, with a
+/// script that asks for the ground under (0, 0): `flint-player` reads 5.2
+/// there (the issue's run), and so must `flint render --scripts` and
+/// `flint playtest` (the player's own frames with no window, #1343). The
+/// capture used to drop the ground its bind made, and its scripts read 0.
+#[test]
+fn terrain_height_in_a_capture_reads_the_ground_the_player_reads() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("render_scripts_cli")
+        .join("terrain_height");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::create_dir_all(dir.join("terrain")).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/scenes");
+    std::fs::copy(
+        fixture.join("terrain/heightmap.png"),
+        dir.join("terrain/heightmap.png"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("game.scene.toml"),
+        "[scene]\nname = \"Probe\"\n\n\
+         [camera]\nposition = [3.0, 12.0, 24.0]\ntarget = [0.0, 4.0, 0.0]\n\n\
+         [entities.ground]\narchetype = \"terrain\"\n\
+         [entities.ground.transform]\nposition = [-32.0, 0.0, -32.0]\n\
+         [entities.ground.terrain]\nheightmap = \"./terrain/heightmap.png\"\n\
+         width = 64.0\ndepth = 64.0\nheight_scale = 6.0\nchunk_resolution = 64\n\n\
+         [entities.probe.script]\nsource = \"probe.rhai\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scripts/probe.rhai"),
+        "fn on_update() {\n\
+         \x20   let g = terrain_height(0.0, 0.0);\n\
+         \x20   print(`ground under the probe ${g}`);\n\
+         \x20   test_log(\"ground\", g);\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("idle.txt"), "").unwrap();
+    let schemas = schemas();
+
+    // The capture: the last value its scripts printed
+    let o = std::process::Command::new(FLINT)
+        .arg("render")
+        .arg(dir.join("game.scene.toml"))
+        .arg("--schemas")
+        .arg(&schemas)
+        .args([
+            "--scripts",
+            "--time",
+            "1",
+            "--width",
+            "64",
+            "--height",
+            "48",
+        ])
+        .arg("-o")
+        .arg(dir.join("probe.png"))
+        .output()
+        .expect("run flint");
+    if no_gpu(&o) {
+        return;
+    }
+    ok(&o);
+    let err = plain(&stderr(&o));
+    let rendered: f64 = err
+        .lines()
+        .filter_map(|l| l.split("ground under the probe ").nth(1))
+        .filter_map(|v| v.split_whitespace().next()?.parse().ok())
+        .last()
+        .unwrap_or_else(|| panic!("the probe never printed: {err}"));
+
+    // The playtest: the value it logged
+    let o = std::process::Command::new(FLINT)
+        .current_dir(&dir)
+        .arg("--json")
+        .arg("playtest")
+        .arg("game.scene.toml")
+        .args(["--input-script", "idle.txt", "--exit-after", "1"])
+        .arg("--schemas")
+        .arg(&schemas)
+        .output()
+        .expect("run flint");
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("one JSON report ({e}): {}", stderr(&o)));
+    assert!(o.status.success(), "{report:#}");
+    let played = report["log"]["ground"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("no ground logged: {report:#}"));
+
+    assert!(
+        (rendered - 5.2).abs() < 0.01,
+        "flint render --scripts read {rendered} where flint-player reads 5.2"
+    );
+    assert!(
+        (played - 5.2).abs() < 0.01,
+        "flint playtest read {played} where flint-player reads 5.2"
+    );
+    assert_eq!(
+        rendered, played,
+        "one ground for the capture and the playtest"
+    );
+}
+
+/// #1819: what the ground is at a point, the same in every host. A ramp
+/// rising 1.999 m every 2 m along +x (a 16-bit step of 2047 a texel) with a
+/// splat map painting layer 0 on its low half and layer 2 on its high half.
+/// `flint render --scripts` (the capture keeps the bind's ground, #1731),
+/// `flint playtest` (the ground reader, no GPU, #1343) and
+/// `flint playtest --render` (the player's own bind) read one normal, one
+/// slope and one surface.
+#[test]
+fn terrain_normal_slope_and_surface_are_one_answer_in_every_host() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("render_scripts_cli")
+        .join("terrain_surface");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::create_dir_all(dir.join("terrain")).unwrap();
+    image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_fn(33, 33, |x, _| {
+        image::Luma([x as u16 * 2047])
+    })
+    .save(dir.join("terrain/ramp.png"))
+    .unwrap();
+    image::RgbaImage::from_fn(4, 4, |x, _| {
+        image::Rgba(if x < 2 {
+            [255, 0, 0, 0]
+        } else {
+            [0, 0, 255, 0]
+        })
+    })
+    .save(dir.join("terrain/splat.png"))
+    .unwrap();
+    std::fs::write(
+        dir.join("game.scene.toml"),
+        "[scene]\nname = \"Ramp\"\n\n\
+         [camera]\nposition = [0.0, 60.0, 70.0]\ntarget = [0.0, 30.0, 0.0]\n\n\
+         [entities.ground]\narchetype = \"terrain\"\n\
+         [entities.ground.transform]\nposition = [-32.0, 0.0, -32.0]\n\
+         [entities.ground.terrain]\nheightmap = \"./terrain/ramp.png\"\n\
+         splat_map = \"./terrain/splat.png\"\n\
+         width = 64.0\ndepth = 64.0\nheight_scale = 64.0\nchunk_resolution = 16\n\n\
+         [entities.probe.script]\nsource = \"probe.rhai\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scripts/probe.rhai"),
+        "fn on_update() {\n\
+         \x20   let n = terrain_normal(-20.0, 5.0);\n\
+         \x20   let s = terrain_slope(-20.0, 5.0);\n\
+         \x20   let a = terrain_surface(-20.0, 5.0);\n\
+         \x20   let b = terrain_surface(2.0, -3.0);\n\
+         \x20   print(`surface ${n.x} ${n.y} ${n.z} ${s} ${a.layer} ${a.weights[0]} ${b.layer} ${b.weights[0]} ${b.weights[2]}`);\n\
+         \x20   test_log(\"nx\", n.x);\n\
+         \x20   test_log(\"ny\", n.y);\n\
+         \x20   test_log(\"nz\", n.z);\n\
+         \x20   test_log(\"slope\", s);\n\
+         \x20   test_log(\"a_layer\", a.layer);\n\
+         \x20   test_log(\"a_w0\", a.weights[0]);\n\
+         \x20   test_log(\"b_layer\", b.layer);\n\
+         \x20   test_log(\"b_w0\", b.weights[0]);\n\
+         \x20   test_log(\"b_w2\", b.weights[2]);\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("idle.txt"), "").unwrap();
+    let schemas = schemas();
+    const KEYS: [&str; 9] = [
+        "nx", "ny", "nz", "slope", "a_layer", "a_w0", "b_layer", "b_w0", "b_w2",
+    ];
+
+    // What the ramp is: a gradient of 2047 / 65535 * 64 m every 2 m
+    let g = 2047.0 / 65535.0 * 64.0 / 2.0;
+    let len = (1.0f64 + g * g).sqrt();
+    let want = [
+        -g / len,
+        1.0 / len,
+        0.0,
+        g.atan().to_degrees(),
+        0.0,
+        1.0,
+        2.0,
+        0.375,
+        0.625,
+    ];
+
+    // The playtests: what each logged
+    let playtest = |extra: &[&str]| -> Option<Vec<f64>> {
+        let o = std::process::Command::new(FLINT)
+            .current_dir(&dir)
+            .arg("--json")
+            .arg("playtest")
+            .arg("game.scene.toml")
+            .args(["--input-script", "idle.txt", "--exit-after", "1"])
+            .args(extra)
+            .arg("--schemas")
+            .arg(&schemas)
+            .output()
+            .expect("run flint");
+        let report: serde_json::Value = serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|e| panic!("one JSON report ({e}): {}", stderr(&o)));
+        let no_gpu = report["failures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|f| {
+                f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("no GPU to draw on")
+            });
+        if no_gpu {
+            return None;
+        }
+        assert!(o.status.success(), "{report:#}");
+        Some(
+            KEYS.iter()
+                .map(|k| {
+                    report["log"][k]
+                        .as_f64()
+                        .unwrap_or_else(|| panic!("no {k} logged: {report:#}"))
+                })
+                .collect(),
+        )
+    };
+    let played = playtest(&[]).expect("a playtest with no render needs no GPU");
+    for (k, (got, want)) in KEYS.iter().zip(played.iter().zip(want)) {
+        assert!(
+            (got - want).abs() < 1e-4,
+            "flint playtest read {k} = {got}, the ramp's is {want}"
+        );
+    }
+
+    // The player's own bind, drawn
+    if let Some(drawn) = playtest(&["--render", "--width", "64", "--height", "48"]) {
+        assert_eq!(drawn, played, "the bind's ground and the reader's are one");
+    }
+
+    // The capture: the last line its scripts printed
+    let o = std::process::Command::new(FLINT)
+        .arg("render")
+        .arg(dir.join("game.scene.toml"))
+        .arg("--schemas")
+        .arg(&schemas)
+        .args([
+            "--scripts",
+            "--time",
+            "1",
+            "--width",
+            "64",
+            "--height",
+            "48",
+        ])
+        .arg("-o")
+        .arg(dir.join("ramp.png"))
+        .output()
+        .expect("run flint");
+    if no_gpu(&o) {
+        return;
+    }
+    ok(&o);
+    let err = plain(&stderr(&o));
+    let rendered: Vec<f64> = err
+        .lines()
+        .filter_map(|l| l.split("surface ").nth(1))
+        .last()
+        .unwrap_or_else(|| panic!("the probe never printed: {err}"))
+        .split_whitespace()
+        .take(KEYS.len())
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert_eq!(
+        rendered, played,
+        "one ground for the capture and the playtest"
+    );
 }

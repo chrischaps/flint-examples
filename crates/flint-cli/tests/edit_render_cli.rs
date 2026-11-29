@@ -106,7 +106,7 @@ fn every_kind_of_file_renders_a_still() {
         ),
         (
             "particles",
-            repo().join("tests/fixtures/scenes/particles/campfire.particles.toml"),
+            repo().join("packages/particles/goldens/scenes/particles/campfire.particles.toml"),
             &["--anim-time", "0.5"],
         ),
         (
@@ -140,6 +140,142 @@ fn every_kind_of_file_renders_a_still() {
         assert_eq!(size, (160, 96), "{kind}: the size asked for");
         assert!(spread > 0.01, "{kind}: one flat colour (spread {spread})");
     }
+}
+
+/// `flint edit <scene>` says its load in one line, the player's (#1164):
+/// the entities, each kind of file, the time and the warnings, and no
+/// `Loaded scene:` / `Entities:` pair or per-file list. The scene viewer
+/// and the track editor alike; `--log-format json` makes it one object
+/// with the figures as fields.
+#[test]
+fn a_scene_says_one_load_summary_as_the_player_does() {
+    let tmp = dir("summary");
+    for (kind, scene, args) in [
+        (
+            "scene",
+            "tests/fixtures/scenes/stylize_props.scene.toml",
+            &[][..],
+        ),
+        (
+            "track",
+            "tests/fixtures/scenes/editors/sweep_garden.scene.toml",
+            &["--spline"][..],
+        ),
+    ] {
+        let o = edit(&repo().join(scene), &tmp.join(format!("{kind}.png")), args);
+        if no_gpu(&o) {
+            return;
+        }
+        assert!(o.status.success(), "{kind}: {}", stderr(&o));
+        let text = stderr(&o);
+        let loads: Vec<&str> = text.lines().filter(|l| l.contains("Loaded ")).collect();
+        let summary: Vec<&&str> = loads
+            .iter()
+            .filter(|l| l.contains(" entities, ") && l.contains(" ms; "))
+            .collect();
+        assert_eq!(summary.len(), 1, "{kind}: one summary line\n{text}");
+        assert!(
+            summary[0].contains("stylize_props") || summary[0].contains("sweep_garden"),
+            "{kind}: the summary names the scene: {}",
+            summary[0]
+        );
+        assert!(
+            !text.contains("Loaded scene:") && !text.contains("Entities:"),
+            "{kind}: the old pair is gone\n{text}"
+        );
+        assert!(
+            !text.contains("Loaded model:"),
+            "{kind}: files are counted, not listed\n{text}"
+        );
+
+        let mut json_args = args.to_vec();
+        json_args.extend(["--log-format", "json"]);
+        let o = edit(
+            &repo().join(scene),
+            &tmp.join(format!("{kind}-json.png")),
+            &json_args,
+        );
+        assert!(o.status.success(), "{kind} json: {}", stderr(&o));
+        let summaries: Vec<serde_json::Value> = stderr(&o)
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l)
+                    .unwrap_or_else(|e| panic!("{kind}: not a JSON line ({e}): {l}"))
+            })
+            .filter(|v| v["target"] == "load" && v.get("entities").is_some())
+            .collect();
+        assert_eq!(summaries.len(), 1, "{kind}: {}", stderr(&o));
+        let s = &summaries[0];
+        assert!(s["entities"].as_u64().unwrap() > 0, "{s}");
+        assert!(s["ms"].is_u64() && s["warnings"].is_u64(), "{s}");
+    }
+}
+
+/// #1154: the track editor's still shows what the track editor is for, the
+/// spline and its control points, painted over the scene by the same
+/// overlay the window paints (`Editor::overlay`). Its curve is the one
+/// green (80, 200, 120) in the picture and its points are white discs, so
+/// the still is held to pixels of both; before #1154 it had none of either.
+#[test]
+fn the_track_still_shows_the_spline_and_its_points() {
+    let tmp = dir("track");
+    let out = tmp.join("track.png");
+    let scene = repo().join("tests/fixtures/scenes/editors/sweep_garden.scene.toml");
+    let o = std::process::Command::new(FLINT)
+        .current_dir(repo())
+        .arg("edit")
+        .arg(&scene)
+        .args(["--spline", "--width", "960", "--height", "540", "--render"])
+        .arg(&out)
+        .output()
+        .expect("run flint");
+    if no_gpu(&o) {
+        return;
+    }
+    assert!(o.status.success(), "{}", stderr(&o));
+    let img = image::open(&out).unwrap().to_rgb8();
+    let near = |p: &image::Rgb<u8>, c: [u8; 3], within: i32| {
+        (0..3).all(|i| (p[i] as i32 - c[i] as i32).abs() <= within)
+    };
+    let curve = img.pixels().filter(|p| near(p, [80, 200, 120], 6)).count();
+    let points = img.pixels().filter(|p| near(p, [255, 255, 255], 2)).count();
+    // The loop is a few hundred pixels round in a 960-pixel still, much of it
+    // under its eight points, each a white disc of radius 6 (about 110 pixels)
+    assert!(curve > 150, "the curve drew {curve} pixels");
+    assert!(
+        points > 400,
+        "the control points drew {points} white pixels"
+    );
+}
+
+/// #1441: `flint edit <scene> --render` sweeps the scene's `spline_mesh`es
+/// as `flint render` does, so a still of the Sweep Garden from the scene
+/// viewer is `flint render`'s of it byte for byte, all six shapes there.
+/// Before, the viewer drew the lawn alone.
+#[test]
+fn the_scene_viewer_draws_what_flint_render_draws_of_a_swept_track() {
+    let tmp = dir("swept");
+    let scene = repo().join("tests/fixtures/scenes/editors/sweep_garden.scene.toml");
+    let viewer = tmp.join("viewer.png");
+    let o = edit(&scene, &viewer, &["--no-grid"]);
+    if no_gpu(&o) {
+        return;
+    }
+    assert!(o.status.success(), "{}", stderr(&o));
+    let render = tmp.join("render.png");
+    let o = std::process::Command::new(FLINT)
+        .current_dir(repo())
+        .arg("render")
+        .arg(&scene)
+        .args(["--width", "160", "--height", "96", "--no-grid", "-o"])
+        .arg(&render)
+        .output()
+        .expect("run flint");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        std::fs::read(&viewer).unwrap() == std::fs::read(&render).unwrap(),
+        "the viewer's still and flint render's differ"
+    );
 }
 
 /// The camera flags mean the same in every editor with a view: a yaw
@@ -198,7 +334,7 @@ fn a_flag_the_editor_doesnt_take_is_an_error() {
             "--no-grid doesn't apply to a texture pipeline spec",
         ),
         (
-            repo().join("tests/fixtures/scenes/particles/campfire.particles.toml"),
+            repo().join("packages/particles/goldens/scenes/particles/campfire.particles.toml"),
             vec!["--clip", "Walk"],
             "--clip doesn't apply to a particle effect",
         ),
