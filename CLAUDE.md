@@ -46,7 +46,12 @@ a music manifest's stems) is from this root.
   merged engine and adds or changes the bench.
 - **Every scene has an entry in `index.toml`**; `flint examples --check`
   fails a scene on disk with none, an entry with no file, or a scene that
-  fails `flint validate`.
+  fails `flint validate`. A package's own example, kept in the engine beside
+  its code (the Mountain, `engine/packages/terrain/examples/mountain/`), is
+  listed by its path under `engine/`, not copied: the walk skips `engine/`,
+  the entry doesn't, and the scene resolves by the engine's `flint.toml`.
+  An entry's `packages` is skipped by a flint without them, so CI builds
+  with `--features packages`.
 - **Nothing pins the examples' pixels.** Flint's goldens load frozen copies in
   its `tests/fixtures/scenes/`; improve an example freely. A scene only a test
   needs goes there, in Flint, not here.

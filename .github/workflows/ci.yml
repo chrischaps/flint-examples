@@ -27,10 +27,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
-          key: headless
+          key: headless-packages
 
-      - name: Build the engine's headless CLI
-        run: cargo build --manifest-path engine/Cargo.toml -p flint-cli --no-default-features --bin flint
+      # Every package and no device crate, the binary Flint's own docs-check
+      # job builds. A CLI without a package `--check`s an example that names
+      # it as a SKIP, never loaded: the Mountain names terrain and physics
+      # (Flint #1868), which a bare --no-default-features build lacks.
+      - name: Build the engine's headless CLI (every package)
+        run: cargo build --manifest-path engine/Cargo.toml -p flint-cli --no-default-features --features packages --bin flint
 
       # The index matches the folder, and every scene validates: a scene on
       # disk with no entry, an entry with no file, an empty topic or
