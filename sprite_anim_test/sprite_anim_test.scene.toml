@@ -20,7 +20,7 @@ texture = "character_sheet.png"
 width = 2.0
 height = 2.0
 layer = 10
-[entities.character.sprite_animator]
+[entities.character.animator]
 clip = "idle"
 playing = true
 speed = 1.0
